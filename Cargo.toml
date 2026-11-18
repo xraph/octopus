@@ -1,5 +1,7 @@
 [workspace]
-resolver = "2"
+# "3" is "2" plus MSRV-aware resolution: cargo update only locks crates that
+# build on the workspace rust-version below.
+resolver = "3"
 members = [
     "crates/octopus-core",
     "crates/octopus-runtime",
