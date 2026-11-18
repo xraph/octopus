@@ -145,7 +145,7 @@ pub fn trigger_federation(registry: &SchemaRegistry, federation: &SchemaFederati
 
     for service_name in &service_names {
         if let Ok(registration) = registry.get_service(service_name) {
-            all_schemas.extend(registration.schemas.clone());
+            all_schemas.extend(registration.schemas);
         }
     }
 

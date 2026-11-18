@@ -95,11 +95,7 @@ fn should_compress_response(response: &Response<Body>, config: &CompressionConfi
     }
 
     // Check status code (only compress successful responses)
-    if !response.status().is_success() {
-        return false;
-    }
-
-    true
+    response.status().is_success()
 }
 
 /// Compress response body
