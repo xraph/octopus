@@ -254,6 +254,20 @@ impl RequestLimits {
         uri: &http::Uri,
         headers: &http::HeaderMap,
     ) -> std::result::Result<(), LimitViolation> {
+        self.check_parts_with_max_body(uri, headers, self.config.max_body_size)
+    }
+
+    /// [`check_parts`](Self::check_parts) with `max_body` in place of the
+    /// configured body cap, for a route that sets its own.
+    ///
+    /// # Errors
+    /// Returns the first [`LimitViolation`] found.
+    pub fn check_parts_with_max_body(
+        &self,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+        max_body: usize,
+    ) -> std::result::Result<(), LimitViolation> {
         let uri_len = uri.to_string().len();
         if uri_len > self.config.max_uri_length {
             return Err(LimitViolation::UriTooLong {
@@ -275,11 +289,8 @@ impl RequestLimits {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok())
         {
-            if len > self.config.max_body_size {
-                return Err(LimitViolation::BodyTooLarge {
-                    len,
-                    max: self.config.max_body_size,
-                });
+            if len > max_body {
+                return Err(LimitViolation::BodyTooLarge { len, max: max_body });
             }
         }
 

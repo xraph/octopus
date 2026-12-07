@@ -948,15 +948,19 @@ impl RequestHandler {
         // before reading any of the body, so an oversize declared body is
         // answered 413 without forwarding or buffering a byte of it.
         let (parts, body) = req.into_parts();
-        if let Some(limits) = self.request_limits.as_deref() {
-            if let Err(violation) = limits.check_parts(&parts.uri, &parts.headers) {
+        // The route's own body limit, when it sets one, replaces the gateway's
+        // in every check below and while the body streams.
+        let body_max = self.body_size_limit(&parts, &path);
+        if let (Some(limits), Some(max)) = (self.request_limits.as_deref(), body_max) {
+            if let Err(violation) =
+                limits.check_parts_with_max_body(&parts.uri, &parts.headers, max)
+            {
                 warn!(%violation, "Rejecting request that exceeds gateway limits");
                 return Ok(limits.violation_response(&violation).map(Either::Left));
             }
             // A body whose length the transport knows without a
             // Content-Length header (HTTP/3 arrives collected) is checked too.
             if let Some(len) = http_body::Body::size_hint(&body).exact() {
-                let max = limits.max_body_size();
                 if len > max as u64 {
                     let violation = octopus_middleware::LimitViolation::BodyTooLarge {
                         len: usize::try_from(len).unwrap_or(usize::MAX),
@@ -974,10 +978,7 @@ impl RequestHandler {
         let stream = self.should_stream_body(&parts, &body, &path);
         let mut req = Request::from_parts(parts, Full::new(Bytes::new()));
         let streamed = if stream {
-            let limit = self
-                .request_limits
-                .as_deref()
-                .map(|l| l.max_body_size() as u64);
+            let limit = body_max.map(|max| max as u64);
             debug!(
                 path = %path,
                 size_hint = ?http_body::Body::size_hint(&body).exact(),
@@ -989,7 +990,7 @@ impl RequestHandler {
                 limit,
             ))
         } else {
-            match self.buffer_body(body).await? {
+            match self.buffer_body(body, body_max).await? {
                 Ok(bytes) => *req.body_mut() = Full::new(bytes),
                 Err(too_large) => return Ok(too_large),
             }
@@ -1295,15 +1296,35 @@ impl RequestHandler {
             .any(|mw| mw.needs_request_body(parts))
     }
 
-    /// Read a request body into memory, enforcing `max_body_size` frame by
-    /// frame. An oversize body yields the `413` response (as `Err`), and is
-    /// not read past the limit.
-    async fn buffer_body<B>(&self, body: B) -> Result<std::result::Result<Bytes, Response<Body>>>
+    /// The body-size cap for a request: its route's `max_body_size` when the
+    /// route sets one, else the gateway's. `None` when request limits are
+    /// off, in which case no route cap applies either.
+    fn body_size_limit(&self, parts: &http::request::Parts, path: &str) -> Option<usize> {
+        let limits = self.request_limits.as_deref()?;
+        let probe = Request::from_parts(parts.clone(), ());
+        let host = Self::request_host(&probe);
+        let route_max = self
+            .router
+            .find_route(&host, &parts.method, path)
+            .ok()
+            .and_then(|route| route.max_body_size);
+        Some(route_max.unwrap_or_else(|| limits.max_body_size()))
+    }
+
+    /// Read a request body into memory, enforcing `max` (see
+    /// [`body_size_limit`](Self::body_size_limit)) frame by frame. An oversize
+    /// body yields the `413` response (as `Err`), and is not read past the
+    /// limit.
+    async fn buffer_body<B>(
+        &self,
+        body: B,
+        max: Option<usize>,
+    ) -> Result<std::result::Result<Bytes, Response<Body>>>
     where
         B: http_body::Body<Data = Bytes>,
         B::Error: std::fmt::Display,
     {
-        let Some(limits) = self.request_limits.as_deref() else {
+        let (Some(limits), Some(max)) = (self.request_limits.as_deref(), max) else {
             return Ok(Ok(body
                 .collect()
                 .await
@@ -1315,7 +1336,6 @@ impl RequestHandler {
         // so the header check cannot bound the body on its own. Accumulate
         // frame by frame and stop the moment the cap is passed, so an
         // oversize body is never fully held and its stream is not drained.
-        let max = limits.max_body_size();
         let mut buf = bytes::BytesMut::new();
         let mut body = std::pin::pin!(body);
 
@@ -2054,7 +2074,9 @@ impl RequestHandler {
                         if let Some(limits) = self.request_limits.as_deref() {
                             let violation = octopus_middleware::LimitViolation::BodyTooLarge {
                                 len: usize::try_from(received).unwrap_or(usize::MAX),
-                                max: limits.max_body_size(),
+                                max: route
+                                    .max_body_size
+                                    .unwrap_or_else(|| limits.max_body_size()),
                             };
                             return Ok(limits.violation_response(&violation));
                         }
