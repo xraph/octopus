@@ -148,9 +148,28 @@ calls use that same `instance.id`.
 `schemas_applied: 0` on a service that lists schemas means the gateway could not fetch them yet
 (the service is still starting, or its schema endpoint failed). The registration still succeeds,
 and the gateway keeps the service's existing FARP routes rather than wiping them. It then retries
-the schema locations on each heartbeat for that instance (the `farp.openapi.path` location
-included), one short attempt each, and swaps in the fresh routes as soon as a fetch works. A
-fetch that works and declares no routes is a real answer: it replaces the routes with none.
+the schema locations (the `farp.openapi.path` location included) in the background, starting
+after 250ms and backing off to every 15 seconds for up to 10 minutes, and on each heartbeat for
+that instance. It swaps in the fresh routes as soon as a fetch works, so a client that pushes once
+and never heartbeats (forge does this) still gets its routes. A fetch that works and declares no
+routes is a real answer: it replaces the routes with none.
+
+The gateway accepts any manifest `version` with its protocol major (`1.x.y`), newer minors
+included, so services on newer farp releases (1.3.x) register without an upgrade on the gateway.
+
+When the manifest has a `route_table`, each entry can set limits for its own route. A route
+without them keeps the gateway defaults.
+
+| Entry field | Becomes |
+|-------------|---------|
+| `timeout` | The route's timeout, in place of `gateway.request_timeout`. A Go duration string: `30m0s`, `1h30m`, `250ms`. |
+| `max_body_size` | The route's body limit in bytes, in place of `gateway.max_body_size`. `0` or absent keeps the default. |
+| `rate_limit.requests_per_second` | A per-route limit of that many requests per second. |
+| `cors` | The route's CORS override (`allowed_origins`, `allowed_methods`, `allowed_headers`, `allow_credentials`, `max_age`, default 3600). |
+
+The other descriptor fields are ignored: `rate_limit` burst, strategy, key, status code and
+headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public` and `deprecated`.
+Routes built from an OpenAPI document, with no route table, always use the gateway defaults.
 
 </Tab>
 <Tab value="Legacy">
@@ -265,6 +284,9 @@ Deregister a single instance by ID (FARP v1 push protocol). Send on graceful shu
 ```http
 DELETE /farp/deregister/user-service-7f9c
 ```
+
+Path-escape the id when it holds reserved characters (`payments%2F7f9c` for `payments/7f9c`); the
+gateway decodes it before the lookup. Heartbeats take the id the same way.
 
 **Response (`200 OK`)**:
 
