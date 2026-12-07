@@ -17,6 +17,7 @@ octopus-farp = { path = "../octopus-farp" }
 # Kubernetes
 kube = { workspace = true }
 k8s-openapi = { workspace = true }
+jiff = { workspace = true }
 schemars = { workspace = true }
 
 # HTTP (route method types)

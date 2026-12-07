@@ -42,7 +42,7 @@ mod live {
                         .meta()
                         .creation_timestamp
                         .as_ref()
-                        .map(|t| t.0.to_rfc3339());
+                        .map(|t| t.0.to_string());
                     let spec = serde_json::to_value(&item)
                         .ok()
                         .and_then(|v| v.get("spec").cloned())

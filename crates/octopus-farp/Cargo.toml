@@ -53,8 +53,8 @@ reqwest = { version = "0.13", features = ["json"] }
 etcd-client = { version = "0.17", optional = true }
 
 # Kubernetes (optional)
-kube = { version = "0.96", features = ["client", "runtime", "rustls-tls"], optional = true }
-k8s-openapi = { version = "0.23", features = ["v1_30"], optional = true }
+kube = { version = "4.2.1", features = ["client", "runtime", "rustls-tls"], optional = true }
+k8s-openapi = { version = "0.28", features = ["v1_32"], optional = true }
 
 # Validation
 jsonschema = { version = "0.17", default-features = false, optional = true }
