@@ -177,6 +177,18 @@ octopus serve -c ./config.d
   do not override them. Keep each of these sections defined in a single file.
 </Callout>
 
+## Reloading on change
+
+`octopus serve` watches the files it loaded, checking every 5 seconds. When one changes and the
+merged result validates, the gateway swaps in the new `routes` and `upstreams` without a restart.
+Upstreams the new config no longer lists are removed. Routes and upstreams that FARP services, the
+admin API or the Kubernetes controller created stay as they are. An edit that fails to parse or
+validate is logged and the running config stays.
+
+Only routes and upstreams reload. Changes to listeners, TLS, middleware, auth, `admin` and `farp`
+need a restart. A directory passed to `-c` is expanded when the gateway starts, so a file added to
+it later needs a restart too.
+
 ## Validation
 
 Validate a configuration without starting the gateway:

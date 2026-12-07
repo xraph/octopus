@@ -65,6 +65,10 @@ glob = "0.3"
 # rustls client (the Kubernetes discovery client) is built.
 rustls = { workspace = true }
 
+[dev-dependencies]
+tempfile.workspace = true
+wiremock.workspace = true
+
 [features]
 # Kubernetes-first: ship the operator + K8s discovery by default.
 default = ["kubernetes"]

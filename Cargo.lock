@@ -402,7 +402,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "auth-jwt"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -738,7 +738,7 @@ dependencies = [
 
 [[package]]
 name = "cache-redis"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "octopus-plugins",
 ]
@@ -2823,7 +2823,7 @@ dependencies = [
 
 [[package]]
 name = "kafka-producer"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "octopus-plugins",
 ]
@@ -3484,7 +3484,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-admin"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "askama",
  "askama_axum",
@@ -3526,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-auth"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3556,7 +3556,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-cli"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3584,10 +3584,12 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "tempfile",
  "tokio",
  "tracing",
  "tracing-opentelemetry",
  "tracing-subscriber",
+ "wiremock",
 ]
 
 [[package]]
@@ -3611,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-config"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "http",
@@ -3632,7 +3634,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-core"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3655,7 +3657,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-discovery"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3682,7 +3684,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-examples"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "axum 0.7.9",
@@ -3707,7 +3709,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-farp"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3729,6 +3731,7 @@ dependencies = [
  "octopus-core",
  "octopus-discovery",
  "octopus-router",
+ "percent-encoding",
  "reqwest",
  "serde",
  "serde_json",
@@ -3744,7 +3747,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-graphql"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "apollo-compiler",
  "async-trait",
@@ -3762,7 +3765,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-health"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3781,7 +3784,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-http3"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3803,7 +3806,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-k8s"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "arc-swap",
  "async-trait",
@@ -3827,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-metrics"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "dashmap 5.5.3",
  "http",
@@ -3840,7 +3843,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-middleware"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-compression",
@@ -3884,7 +3887,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-plugin-api"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3900,7 +3903,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-plugin-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3921,7 +3924,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-plugins"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3940,7 +3943,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-protocols"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3969,7 +3972,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-proxy"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4005,7 +4008,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-router"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "criterion",
@@ -4021,7 +4024,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-runtime"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -4060,6 +4063,7 @@ dependencies = [
  "octopus-tls",
  "parking_lot",
  "serde_json",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-tungstenite 0.21.0",
@@ -4072,7 +4076,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-scripting"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "async-trait",
  "base64 0.21.7",
@@ -4131,7 +4135,7 @@ dependencies = [
 
 [[package]]
 name = "octopus-ui"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "criterion",
  "once_cell",
@@ -4906,7 +4910,7 @@ dependencies = [
 
 [[package]]
 name = "rate-limiter"
-version = "0.5.0"
+version = "0.6.0"
 dependencies = [
  "octopus-plugins",
 ]

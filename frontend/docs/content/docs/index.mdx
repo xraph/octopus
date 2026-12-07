@@ -108,7 +108,7 @@ Run the published container image (the listen port `8080` serves traffic, health
 docker run --rm \
   -p 8080:8080 \
   -v "$(pwd)/config.yaml:/etc/octopus/config.yaml" \
-  ghcr.io/xraph/octopus:0.5.0
+  ghcr.io/xraph/octopus:0.6.0
 ```
 
 Or build from source (Rust 1.88+). The binary is written to `target/release/octopus`:

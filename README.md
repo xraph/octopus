@@ -40,7 +40,7 @@ Images are published for `linux/amd64` and `linux/arm64` on every release.
 docker run --rm \
   -p 8080:8080 -p 9090:9090 \
   -v "$(pwd)/config.yaml:/etc/octopus/config.yaml" \
-  ghcr.io/xraph/octopus:0.5.0
+  ghcr.io/xraph/octopus:0.6.0
 ```
 
 ### From source

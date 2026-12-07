@@ -119,6 +119,10 @@ pub struct Route {
 
     /// Reverse-proxy configuration. `None` = legacy in-cluster strip-only route.
     pub proxy: Option<ProxySpec>,
+
+    /// Largest request body this route accepts, in bytes, in place of the
+    /// gateway-wide `max_body_size`. `None` keeps the gateway default.
+    pub max_body_size: Option<usize>,
 }
 
 /// Per-route CORS override configuration
@@ -168,6 +172,7 @@ pub struct RouteBuilder {
     convention: Option<Convention>,
     gateway_id: Option<Arc<str>>,
     proxy: Option<ProxySpec>,
+    max_body_size: Option<usize>,
 }
 
 impl RouteBuilder {
@@ -308,6 +313,13 @@ impl RouteBuilder {
         self
     }
 
+    /// Set the largest request body this route accepts, in bytes. `None`
+    /// keeps the gateway-wide `max_body_size`.
+    pub fn max_body_size(mut self, bytes: Option<usize>) -> Self {
+        self.max_body_size = bytes;
+        self
+    }
+
     /// Build the route
     pub fn build(self) -> Result<Route> {
         let method = self
@@ -350,6 +362,7 @@ impl RouteBuilder {
             convention: self.convention,
             gateway_id: self.gateway_id,
             proxy: self.proxy,
+            max_body_size: self.max_body_size,
         })
     }
 }

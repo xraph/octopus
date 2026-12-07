@@ -28,6 +28,62 @@ enum TlsMode {
     Operator(octopus_tls::SwappableTlsAcceptor),
 }
 
+/// How often `serve --config` polls the config files when the builder doesn't
+/// say otherwise.
+const DEFAULT_CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Swap a reloaded config's routes and upstreams into `router`.
+///
+/// Only what the config owns changes: routes of origin `config` are replaced,
+/// and upstreams the previous config declared but the new one doesn't are
+/// dropped. Routes and upstreams that FARP services, the admin API or the
+/// Kubernetes controller installed stay. `config_upstreams` holds the names
+/// the config declared and is updated to the new set.
+fn apply_config_reload(
+    router: &Router,
+    new_config: &Config,
+    config_upstreams: &mut std::collections::HashSet<String>,
+) {
+    let removed = router.remove_routes_by_origin(octopus_router::RouteOrigin::Config);
+
+    let mut added = 0usize;
+    for route_config in &new_config.routes {
+        let routes = match route_config.to_routes(octopus_router::RouteOrigin::Config) {
+            Ok(routes) => routes,
+            Err(e) => {
+                tracing::error!(path = %route_config.path, error = %e, "Invalid route in reloaded config, skipping");
+                continue;
+            }
+        };
+        for route in routes {
+            match router.add_route(route) {
+                Ok(()) => added += 1,
+                Err(e) => tracing::error!(error = %e, "Failed to add route during reload"),
+            }
+        }
+    }
+
+    let declared: std::collections::HashSet<String> = new_config
+        .upstreams
+        .iter()
+        .map(|u| u.name.clone())
+        .collect();
+    for gone in config_upstreams.difference(&declared) {
+        router.remove_upstream(gone);
+    }
+    for upstream_config in &new_config.upstreams {
+        router.register_upstream(upstream_config.to_cluster());
+    }
+    *config_upstreams = declared;
+
+    tracing::info!(
+        routes_removed = removed,
+        routes_added = added,
+        upstreams = new_config.upstreams.len(),
+        "Configuration reloaded"
+    );
+}
+
 /// Serve a single connection (HTTP/1.1 or HTTP/2 auto-detected), injecting the
 /// optional client-certificate CN (mTLS) into request extensions.
 async fn serve_io<IO>(
@@ -197,6 +253,8 @@ pub struct Server {
     protocol_handlers: Vec<Arc<dyn ProtocolHandler>>,
     /// Optional config file paths for hot-reload support.
     config_paths: Option<Vec<std::path::PathBuf>>,
+    /// How often the config files are polled for changes.
+    config_reload_interval: Duration,
     /// Lifecycle state backing the health probes.
     lifecycle: LifecycleState,
     /// Operator-managed (hot-swappable) TLS acceptor, when the gateway listener
@@ -723,10 +781,11 @@ impl Server {
         let mut config_reload_rx: Option<tokio::sync::mpsc::Receiver<Config>> =
             if let Some(ref paths) = self.config_paths {
                 if !paths.is_empty() {
-                    let watcher = ConfigWatcher::new(paths.clone(), Duration::from_secs(5));
+                    let watcher = ConfigWatcher::new(paths.clone(), self.config_reload_interval);
                     tracing::info!(
                         paths = ?paths,
-                        "Config hot-reload enabled (polling every 5s)"
+                        interval_ms = self.config_reload_interval.as_millis(),
+                        "Config hot-reload enabled"
                     );
                     Some(watcher.watch().await)
                 } else {
@@ -735,6 +794,14 @@ impl Server {
             } else {
                 None
             };
+        // Upstreams the config declares, so a reload can drop the ones a new
+        // config no longer lists without touching FARP or admin upstreams.
+        let mut config_upstreams: std::collections::HashSet<String> = self
+            .config
+            .upstreams
+            .iter()
+            .map(|u| u.name.clone())
+            .collect();
 
         // A pinned timer for the graceful-drain window. It starts far in the
         // future and is only armed (reset) once shutdown begins; the `draining`
@@ -791,35 +858,7 @@ impl Server {
                     }
                 } => {
                     tracing::info!("Applying hot-reloaded configuration");
-
-                    // 1. Clear existing routes and re-register from new config
-                    self.router.clear();
-
-                    for route_config in &new_config.routes {
-                        let routes = match route_config.to_routes(octopus_router::RouteOrigin::Config) {
-                            Ok(routes) => routes,
-                            Err(e) => {
-                                tracing::error!(path = %route_config.path, error = %e, "Invalid route in reloaded config, skipping");
-                                continue;
-                            }
-                        };
-                        for route in routes {
-                            if let Err(e) = self.router.add_route(route) {
-                                tracing::error!(error = %e, "Failed to add route during reload");
-                            }
-                        }
-                    }
-
-                    // 2. Re-register upstreams
-                    for upstream_config in &new_config.upstreams {
-                        self.router.register_upstream(upstream_config.to_cluster());
-                    }
-
-                    tracing::info!(
-                        routes = new_config.routes.len(),
-                        upstreams = new_config.upstreams.len(),
-                        "Configuration reloaded successfully"
-                    );
+                    apply_config_reload(&self.router, &new_config, &mut config_upstreams);
                 }
 
                 // Handle shutdown signal — begin draining but KEEP accepting for
@@ -929,6 +968,7 @@ pub struct ServerBuilder {
     enable_plugins: bool,
     enable_protocols: bool,
     config_paths: Option<Vec<std::path::PathBuf>>,
+    config_reload_interval: Duration,
 }
 
 impl ServerBuilder {
@@ -941,6 +981,7 @@ impl ServerBuilder {
             enable_plugins: true,
             enable_protocols: true,
             config_paths: None,
+            config_reload_interval: DEFAULT_CONFIG_RELOAD_INTERVAL,
         }
     }
 
@@ -976,11 +1017,20 @@ impl ServerBuilder {
 
     /// Set config file paths to enable hot-reload support.
     ///
-    /// When set, the server will poll these files for changes and
-    /// automatically reload routes and upstreams when the configuration
-    /// is modified.
+    /// When set, the server polls these files and, when one changes and the
+    /// merged result is valid, replaces the routes and upstreams the config
+    /// declares. FARP, admin API and Kubernetes routes are kept. Other
+    /// settings (listeners, TLS, middleware, FARP options) still need a
+    /// restart.
     pub fn config_paths(mut self, paths: Vec<std::path::PathBuf>) -> Self {
         self.config_paths = Some(paths);
+        self
+    }
+
+    /// How often to poll the [`config_paths`](Self::config_paths) for
+    /// changes. Defaults to 5 seconds.
+    pub fn config_reload_interval(mut self, interval: Duration) -> Self {
+        self.config_reload_interval = interval;
         self
     }
 
@@ -1152,6 +1202,7 @@ impl ServerBuilder {
             plugin_manager,
             protocol_handlers,
             config_paths: self.config_paths,
+            config_reload_interval: self.config_reload_interval,
             lifecycle,
             operator_tls,
             gateway_index,
@@ -1536,6 +1587,57 @@ mod tests {
     use super::*;
     use octopus_config::{ConfigBuilder, GatewayConfig};
     use std::time::Duration;
+
+    fn reload_config(upstream: &str, route: &str) -> Config {
+        octopus_config::load_from_str(
+            &format!(
+                "gateway: {{listen: '127.0.0.1:8080'}}\n\
+                 upstreams: [{{name: {upstream}, instances: [{{id: {upstream}-0, host: 127.0.0.1, port: 9}}]}}]\n\
+                 routes: [{{path: {route}, methods: [GET], upstream: {upstream}}}]\n"
+            ),
+            octopus_config::ConfigFormat::Yaml,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn config_reload_replaces_only_what_the_config_owns() {
+        let router = Router::new();
+        let first = reload_config("first", "/one");
+        let mut declared = std::collections::HashSet::new();
+        apply_config_reload(&router, &first, &mut declared);
+
+        // Routes and an upstream from elsewhere.
+        router.register_upstream(octopus_core::UpstreamCluster::new("billing"));
+        for (origin, path) in [
+            (octopus_router::RouteOrigin::Farp, "/billing/invoices"),
+            (octopus_router::RouteOrigin::Admin, "/manual"),
+        ] {
+            router
+                .add_route(
+                    octopus_router::RouteBuilder::new()
+                        .method(http::Method::GET)
+                        .path(path)
+                        .upstream_name("billing")
+                        .origin(origin)
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+
+        apply_config_reload(&router, &reload_config("second", "/two"), &mut declared);
+
+        let get = http::Method::GET;
+        assert!(router.match_route("", &get, "/one").is_err());
+        assert!(router.match_route("", &get, "/two").is_ok());
+        assert!(router.match_route("", &get, "/billing/invoices").is_ok());
+        assert!(router.match_route("", &get, "/manual").is_ok());
+        assert!(router.get_upstream("first").is_none());
+        assert!(router.get_upstream("second").is_some());
+        assert!(router.get_upstream("billing").is_some());
+        assert_eq!(declared, ["second".to_string()].into_iter().collect());
+    }
 
     #[test]
     fn legacy_star_hostname_binds_host_agnostic_routes_with_policy() {

@@ -150,6 +150,24 @@ impl Router {
         removed
     }
 
+    /// Remove every route that came from `origin`, across all methods and
+    /// hosts. Returns the number of routes removed.
+    pub fn remove_routes_by_origin(&self, origin: RouteOrigin) -> usize {
+        let removed = self
+            .tries
+            .iter_mut()
+            .map(|mut entry| entry.value_mut().remove_by_origin(origin))
+            .sum();
+        if removed > 0 {
+            tracing::debug!(
+                origin = origin.as_str(),
+                removed,
+                "Routes removed from router by origin"
+            );
+        }
+        removed
+    }
+
     /// Every route carrying `id`, across all methods and hosts.
     pub fn routes_by_id(&self, id: &str) -> Vec<Route> {
         self.get_all_routes()

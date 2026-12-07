@@ -173,12 +173,27 @@ impl SchemaRegistry {
         }
     }
 
-    /// Convert local manifest to external format
-    fn to_external_manifest(&self, manifest: &SchemaManifest) -> farp::types::SchemaManifest {
-        // Convert via serde to handle type differences
-        // This works because both types have the same structure and derive Serialize/Deserialize
-        let json = serde_json::to_value(manifest).expect("Failed to serialize manifest");
-        serde_json::from_value(json).expect("Failed to deserialize manifest")
+    /// Convert local manifest to external format.
+    ///
+    /// The farp crate's registry only takes manifests whose minor version is
+    /// at most its own protocol version (1.1.0), while services on newer farp
+    /// releases send 1.3.x. Octopus has already checked the major version, so
+    /// the copy handed to the farp registry carries the crate's version.
+    fn to_external_manifest(
+        &self,
+        manifest: &SchemaManifest,
+    ) -> Result<farp::types::SchemaManifest> {
+        // Both types share the wire format, so serde converts between them.
+        let json = serde_json::to_value(manifest)
+            .map_err(|e| Error::Farp(format!("Failed to serialize manifest: {e}")))?;
+        let mut external: farp::types::SchemaManifest = serde_json::from_value(json)
+            .map_err(|e| Error::Farp(format!("Failed to convert manifest: {e}")))?;
+        if !farp::is_compatible(&external.version)
+            && crate::manifest::is_compatible(&external.version)
+        {
+            farp::PROTOCOL_VERSION.clone_into(&mut external.version);
+        }
+        Ok(external)
     }
 
     /// Register a service
@@ -189,7 +204,7 @@ impl SchemaRegistry {
         self.check_rate_limit(&service_name)?;
 
         // Convert to external manifest format
-        let external_manifest = self.to_external_manifest(&manifest);
+        let external_manifest = self.to_external_manifest(&manifest)?;
 
         // Use external registry
         self.external_registry
@@ -217,7 +232,7 @@ impl SchemaRegistry {
         self.check_rate_limit(&service_name)?;
 
         // Convert to external manifest format
-        let external_manifest = self.to_external_manifest(&manifest);
+        let external_manifest = self.to_external_manifest(&manifest)?;
 
         // Update in external registry
         self.external_registry
@@ -414,6 +429,29 @@ mod tests {
 
         assert_eq!(registration.service_name, "test-service");
         assert_eq!(registration.manifest.service_name, manifest.service_name);
+    }
+
+    /// forge on farp 1.3.1 sends protocol version "1.3.1"; the farp crate's
+    /// own registry (protocol 1.1.0) refused it with "incompatible protocol
+    /// version" before the version was normalised.
+    #[tokio::test]
+    async fn registers_and_updates_a_newer_minor_manifest() {
+        let registry = SchemaRegistry::new();
+        let mut manifest = create_test_manifest("billing", "1.4.0");
+        manifest.version = "1.3.1".to_string();
+
+        registry.register_service(manifest.clone()).await.unwrap();
+        registry.update_service(manifest).await.unwrap();
+        let stored = registry.get_service("billing").unwrap();
+        assert_eq!(stored.manifest.version, "1.3.1");
+    }
+
+    #[tokio::test]
+    async fn rejects_another_major_in_the_farp_registry() {
+        let registry = SchemaRegistry::new();
+        let mut manifest = create_test_manifest("billing", "1.4.0");
+        manifest.version = "2.0.0".to_string();
+        assert!(registry.register_service(manifest).await.is_err());
     }
 
     #[tokio::test]
