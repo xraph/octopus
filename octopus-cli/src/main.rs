@@ -72,7 +72,8 @@ async fn main() -> Result<()> {
         Commands::Serve { config, log_level } => {
             // Load configuration first so logging can honor observability.logging
             // (level/format). The CLI --log-level still overrides the config level.
-            let config = load_config_paths(&config)?;
+            let files = resolve_config_files(&config)?;
+            let config = load_config_files(&files)?;
             let tracer_provider = init_tracing(log_level.as_deref(), Some(&config.observability))?;
 
             tracing::info!("Starting Octopus API Gateway");
@@ -82,8 +83,14 @@ async fn main() -> Result<()> {
                 "Configuration loaded"
             );
 
-            // Build server
-            let server = ServerBuilder::new().config(config).build().await?;
+            // Watch the files the config came from, so edits apply without a
+            // restart. A directory is expanded once, here: files added to it
+            // later need a restart to be picked up.
+            let server = ServerBuilder::new()
+                .config(config)
+                .config_paths(files)
+                .build()
+                .await?;
 
             // Setup signal handler
             let shutdown_signal = server.shutdown_signal();
@@ -156,77 +163,58 @@ async fn main() -> Result<()> {
 
 /// Load config from one or more paths, supporting directories
 fn load_config_paths(paths: &[PathBuf]) -> octopus_core::Result<octopus_config::Config> {
+    load_config_files(&resolve_config_files(paths)?)
+}
+
+/// The config files `paths` names, in merge order. A directory expands to its
+/// `*.yaml`, `*.yml`, `*.json` and `*.toml` files: all of them by name when it
+/// is the only path, else by extension in that order and by name within each.
+/// No paths means `config.yaml`.
+fn resolve_config_files(paths: &[PathBuf]) -> octopus_core::Result<Vec<PathBuf>> {
     if paths.is_empty() {
-        return load_config("config.yaml", true);
+        return Ok(vec![PathBuf::from("config.yaml")]);
     }
 
-    // Single path
-    if paths.len() == 1 {
-        let path = &paths[0];
-
-        if path.is_dir() {
-            // Directory: glob all config files, sort, merge
-            let mut files: Vec<PathBuf> = Vec::new();
-
-            for ext in &["yaml", "yml", "json", "toml"] {
-                let glob_pattern = path.join(format!("*.{ext}"));
-                if let Ok(entries) = glob::glob(&glob_pattern.to_string_lossy()) {
-                    for entry in entries.flatten() {
-                        files.push(entry);
-                    }
-                }
-            }
-
-            files.sort();
-
-            if files.is_empty() {
-                return Err(octopus_core::Error::Config(format!(
-                    "No config files found in directory: {}",
-                    path.display()
-                )));
-            }
-
-            tracing::info!(
-                dir = %path.display(),
-                files = files.len(),
-                "Loading config from directory"
-            );
-
-            for f in &files {
-                tracing::info!("  Loading: {}", f.display());
-            }
-
-            return load_and_merge(files);
-        }
-
-        // Single file
-        return load_config(path, true);
-    }
-
-    // Multiple paths — expand directories, then merge all
-    let mut all_files: Vec<PathBuf> = Vec::new();
-
+    let mut files: Vec<PathBuf> = Vec::new();
     for path in paths {
-        if path.is_dir() {
-            for ext in &["yaml", "yml", "json", "toml"] {
-                let glob_pattern = path.join(format!("*.{ext}"));
-                if let Ok(entries) = glob::glob(&glob_pattern.to_string_lossy()) {
-                    let mut dir_files: Vec<PathBuf> = entries.flatten().collect();
-                    dir_files.sort();
-                    all_files.extend(dir_files);
-                }
-            }
-        } else {
-            all_files.push(path.clone());
+        if !path.is_dir() {
+            files.push(path.clone());
+            continue;
         }
+        let mut dir_files: Vec<PathBuf> = Vec::new();
+        for ext in &["yaml", "yml", "json", "toml"] {
+            let glob_pattern = path.join(format!("*.{ext}"));
+            if let Ok(entries) = glob::glob(&glob_pattern.to_string_lossy()) {
+                let mut found: Vec<PathBuf> = entries.flatten().collect();
+                found.sort();
+                dir_files.extend(found);
+            }
+        }
+        if paths.len() == 1 {
+            dir_files.sort();
+        }
+        if dir_files.is_empty() && paths.len() == 1 {
+            return Err(octopus_core::Error::Config(format!(
+                "No config files found in directory: {}",
+                path.display()
+            )));
+        }
+        tracing::info!(dir = %path.display(), files = dir_files.len(), "Loading config from directory");
+        files.extend(dir_files);
     }
+    Ok(files)
+}
 
-    tracing::info!(files = all_files.len(), "Merging config files");
-    for f in &all_files {
+/// Load one config file, or merge several in order.
+fn load_config_files(files: &[PathBuf]) -> octopus_core::Result<octopus_config::Config> {
+    if let [file] = files {
+        return load_config(file, true);
+    }
+    tracing::info!(files = files.len(), "Merging config files");
+    for f in files {
         tracing::info!("  Loading: {}", f.display());
     }
-
-    load_and_merge(all_files)
+    load_and_merge(files.to_vec())
 }
 
 /// Log output format.
@@ -343,6 +331,32 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn resolve_config_files_expands_directories_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["b.yaml", "a.yml", "c.toml", "notes.txt"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let files = resolve_config_files(&[dir.path().to_path_buf()]).unwrap();
+        let names: Vec<_> = files
+            .iter()
+            .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["a.yml", "b.yaml", "c.toml"]);
+
+        let extra = PathBuf::from("override.yaml");
+        let files = resolve_config_files(&[dir.path().to_path_buf(), extra.clone()]).unwrap();
+        assert_eq!(files.len(), 4);
+        assert_eq!(files.last(), Some(&extra));
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(resolve_config_files(&[empty.path().to_path_buf()]).is_err());
+        assert_eq!(
+            resolve_config_files(&[]).unwrap(),
+            [PathBuf::from("config.yaml")]
+        );
     }
 
     #[test]
