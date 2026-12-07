@@ -185,6 +185,11 @@ fn get_at_path<'a>(root: &'a Value, path: &str) -> Option<&'a Value> {
 
 #[async_trait]
 impl Middleware for BodyTransform {
+    /// Request rules rewrite the body, so they need it in memory.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        !self.config.request_rules.is_empty()
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         let has_request_rules = !self.config.request_rules.is_empty();
         let has_response_rules = !self.config.response_rules.is_empty();

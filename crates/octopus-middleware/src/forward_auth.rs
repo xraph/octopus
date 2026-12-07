@@ -183,6 +183,11 @@ impl fmt::Debug for ForwardAuth {
 
 #[async_trait]
 impl Middleware for ForwardAuth {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, mut req: Request<Body>, next: Next) -> Result<Response<Body>> {
         let path = req.uri().path().to_string();
 

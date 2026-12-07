@@ -93,6 +93,11 @@ impl GraphQlMiddleware {
 
 #[async_trait]
 impl Middleware for GraphQlMiddleware {
+    /// Only requests to the GraphQL endpoint are parsed.
+    fn needs_request_body(&self, parts: &http::request::Parts) -> bool {
+        parts.uri.path() == self.endpoint
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Only intercept the configured endpoint; everything else flows through.
         if req.uri().path() != self.endpoint {

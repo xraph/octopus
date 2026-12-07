@@ -337,10 +337,16 @@ impl Default for RequestLimits {
 
 #[async_trait]
 impl Middleware for RequestLimits {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
-        // The chain's Body is already buffered, so this can only enforce the
-        // header-derived limits. The gateway calls check_parts directly before
-        // buffering; this impl exists for embedders building their own chain.
+        // The chain's Body is already buffered (or, for a streamed request, an
+        // empty placeholder), so this can only enforce the header-derived
+        // limits. The gateway calls check_parts directly before reading the
+        // body; this impl exists for embedders building their own chain.
         if let Err(violation) = self.check_parts(req.uri(), req.headers()) {
             tracing::warn!(%violation, "Request limit exceeded");
             return Ok(self.violation_response(&violation));

@@ -108,6 +108,11 @@ impl fmt::Debug for RequestId {
 
 #[async_trait]
 impl Middleware for RequestId {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, mut req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Check if request already has an ID
         let request_id = if let Some(existing_id) = req.headers().get(&self.header_name) {

@@ -102,6 +102,8 @@ pub struct IntermediateRoute {
     pub authz_rule: Option<String>,
     /// Per-route timeout.
     pub timeout: Option<Duration>,
+    /// Always buffer request bodies instead of streaming large ones.
+    pub buffer_request_body: bool,
     /// Per-route rate limit.
     pub rate_limit: Option<RateLimit>,
     /// Convention for deriving the upstream from the request host. When set, the
@@ -139,6 +141,7 @@ impl IntermediateRoute {
             require_scopes: Vec::new(),
             authz_rule: None,
             timeout: None,
+            buffer_request_body: false,
             rate_limit: None,
             convention: None,
             gateway_id: None,

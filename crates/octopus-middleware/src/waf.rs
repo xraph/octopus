@@ -431,6 +431,11 @@ fn target_matches(rule_target: &WafTarget, inspection_target: &WafTarget) -> boo
 
 #[async_trait]
 impl Middleware for Waf {
+    /// Body inspection needs the body in memory.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        matches!(self.config.inspect, WafTarget::All | WafTarget::Body)
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         let path = req.uri().path().to_string();
 

@@ -119,6 +119,11 @@ impl fmt::Debug for HeaderTransform {
 
 #[async_trait]
 impl Middleware for HeaderTransform {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, mut req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Apply request rules
         Self::apply_rules(req.headers_mut(), &self.config.request);

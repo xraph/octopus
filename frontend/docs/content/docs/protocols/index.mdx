@@ -45,7 +45,9 @@ request body. The first match wins:
 3. **gRPC** — if the `Content-Type` starts with `application/grpc` (or
    `application/grpc-web` / `application/grpc-web-text`), the request is handled by the
    gRPC proxy.
-4. **Everything else** — the body is buffered and the request flows through the normal
+4. **Everything else** — the body is buffered, or streamed when it is large or of unknown
+   length (see [Request bodies](/docs/configuration/gateway#request-bodies)), and the request
+   flows through the normal
    HTTP path: registered protocol handlers (a fallback gRPC handler), then the
    middleware chain, then the reverse proxy.
 

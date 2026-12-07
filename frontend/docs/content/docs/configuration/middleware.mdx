@@ -38,6 +38,7 @@ an upstream) or supplied through plugins.
 | Rate limiting | Per-route `routes[].rate_limit` — see [Routes](/docs/configuration/routes). |
 | Request timeout | `gateway.request_timeout`, overridable per route via `routes[].timeout` — see [Gateway](/docs/configuration/gateway) and [Routes](/docs/configuration/routes). |
 | Body size limit | `gateway.max_body_size` — see [Gateway](/docs/configuration/gateway). |
+| Request body streaming | `gateway.stream_request_bodies` / `gateway.request_buffer_size`, plus per-route `routes[].buffer_request_body` — see [Request bodies](/docs/configuration/gateway#request-bodies). |
 | TLS / mTLS termination | `gateway.tls` — see [TLS](/docs/configuration/tls). |
 | Health checks / circuit breaking | Per-upstream `health_check` / `circuit_breaker` — see [Upstreams](/docs/configuration/upstreams). |
 | Everything else | The `plugins` array — see [below](#plugins). |
@@ -52,6 +53,24 @@ security headers, header and body transforms, request ID injection, request dedu
 caching, redirects, canary routing, and audit logging.
 
 See the [Middleware](/docs/middleware) section for conceptual coverage of each.
+
+## Request bodies
+
+Large request bodies are streamed to the upstream after the chain runs, so a streamed request
+reaches each middleware with an **empty** placeholder body. Before running the chain the gateway
+asks every middleware whether it needs the body, through
+`Middleware::needs_request_body(&self, parts: &http::request::Parts) -> bool`. If any answers
+`true`, the body is buffered (up to `max_body_size`) and every middleware sees it.
+
+The default is `true`, so middleware written without streaming in mind keeps working. Return
+`false` from middleware that never reads or replaces the request body, so uploads stream through
+it. Built-in middleware already does: of the shipped implementations only the WAF (with body
+inspection), body transforms with request rules, the retry middleware (for methods it retries) and
+the GraphQL layer (on its endpoint) ask for the body. Script plugins never see the request body, so
+they don't either.
+
+A middleware that calls `next.run` more than once on a streamed request gets an error on the second
+call rather than an empty body; such middleware must return `true`.
 
 ## Plugins
 

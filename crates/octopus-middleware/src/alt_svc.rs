@@ -35,6 +35,11 @@ impl AltSvc {
 
 #[async_trait]
 impl Middleware for AltSvc {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // A request that already arrived over HTTP/3 needs no advertisement —
         // the client is plainly already using it.
