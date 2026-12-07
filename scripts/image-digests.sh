@@ -2,7 +2,7 @@
 # Print the index digest and the per-architecture digests of a published
 # multi-arch image as one JSON object on stdout:
 #
-#   {"image":"ghcr.io/xraph/octopus","version":"0.5.0",
+#   {"image":"ghcr.io/xraph/octopus","version":"0.6.0",
 #    "index_digest":"sha256:...","digests":{"amd64":"sha256:...","arm64":"sha256:..."}}
 #
 # Usage: scripts/image-digests.sh <image> <version>
@@ -14,7 +14,7 @@ set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
   echo "usage: $0 <image> <version>" >&2
-  echo "example: $0 ghcr.io/xraph/octopus 0.5.0" >&2
+  echo "example: $0 ghcr.io/xraph/octopus 0.6.0" >&2
   exit 2
 fi
 

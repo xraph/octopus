@@ -2,6 +2,31 @@
 
 All notable changes to the Octopus API Gateway project will be documented in this file.
 
+## [0.6.0] - 2026-12-07
+
+Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.
+
+### Added
+
+- `octopus serve --config` watches the files it loaded and, every 5 seconds, applies changed `routes` and `upstreams` without a restart. Upstreams the new config drops are removed. Other sections still need a restart, and a `--config` directory is expanded once at startup.
+- `ServerBuilder::config_reload_interval` sets how often `config_paths` are polled.
+- `Router::remove_routes_by_origin`.
+- A push registration whose schemas can't be fetched yet is retried by the gateway itself, from 250ms backing off to 15s, for up to 10 minutes, as well as on each heartbeat. Clients that push once and never heartbeat, as forge does, get their routes as soon as the service answers.
+- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. Octopus reads `max_body_size` from the raw manifest because the farp crate it builds against doesn't model it yet. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
+- `Route::max_body_size` and `RouteBuilder::max_body_size` hold a per-route body limit.
+
+### Changed
+
+- The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
+- Library API: `SchemaManifest::route_table` holds `RouteTableEntry` values (the farp `RouteDescriptor`, flattened, plus `max_body_size`). `set_route_table` still takes descriptors, and `set_route_entries` takes entries.
+
+### Fixed
+
+- FARP push registration with a manifest `version` newer than 1.1.x answered 500 `incompatible protocol version: manifest version 1.3.1, protocol version 1.1.0`, and forge retried it forever. Any `1.x.y` manifest is accepted now. Versions must be numeric `MAJOR.MINOR.PATCH`, with an optional pre-release or build suffix.
+- A config hot reload cleared every route, FARP, admin API and Kubernetes routes included. It now replaces only the routes that came from config.
+- Heartbeat and deregister decode a path-escaped instance id, so `DELETE /_farp/v1/deregister/payments%2F7f9c` finds `payments/7f9c`.
+- A manifest the farp registry can't convert answers an error in place of panicking the request.
+
 ## [0.5.0] - 2026-10-23
 
 You can now scope routes to hostnames, run admin and FARP on a private port, and authenticate both with tokens a machine can send. A config that sets none of the new keys still behaves as 0.4.1, apart from the items under Changed.
