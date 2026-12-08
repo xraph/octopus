@@ -124,7 +124,7 @@ farp:
     let mut manifest = octopus_farp::SchemaManifest::new("files", "1.0.0", "files-1");
     manifest.version = "1.3.1".to_string();
     manifest.endpoints.health = format!("{}/health", backend.uri());
-    manifest.set_route_entries(
+    manifest.set_route_table(
         serde_json::from_value(serde_json::json!([
             {"path": "/uploads", "methods": ["POST"], "protocol": "rest",
              "timeout": "5s", "max_body_size": ROUTE_MAX_BODY},
