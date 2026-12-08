@@ -1,8 +1,6 @@
 //! Connection pool for managing upstream connections with real HTTP connection pooling
 
-use bytes::Bytes;
 use dashmap::DashMap;
-use http_body_util::Full;
 use hyper::client::conn::http1;
 use hyper_util::rt::TokioIo;
 use octopus_core::{Error, Result, UpstreamInstance};
@@ -727,7 +725,7 @@ pub struct PoolStats {
 /// HTTP/2 connection wrapper — sender is Clone-able for multiplexed streams
 #[derive(Clone)]
 pub struct Http2Sender {
-    sender: hyper::client::conn::http2::SendRequest<Full<Bytes>>,
+    sender: hyper::client::conn::http2::SendRequest<UpstreamBody>,
     created_at: Instant,
 }
 
@@ -758,7 +756,7 @@ impl Http2Pool {
     pub async fn get_sender(
         &self,
         instance: &UpstreamInstance,
-    ) -> Result<hyper::client::conn::http2::SendRequest<Full<Bytes>>> {
+    ) -> Result<hyper::client::conn::http2::SendRequest<UpstreamBody>> {
         let key = UpstreamKey::from_instance(instance);
 
         // Check for existing healthy connection
@@ -847,6 +845,8 @@ impl std::fmt::Debug for Http2Pool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bytes::Bytes;
+    use http_body_util::Full;
 
     #[test]
     fn test_pool_config() {

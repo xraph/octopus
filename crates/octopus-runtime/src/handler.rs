@@ -1913,13 +1913,31 @@ impl RequestHandler {
 
         let (parts, body) = req.into_parts();
 
-        // Read the body within the request limits for the HTTP/2 send. gRPC
-        // unary messages are small; client streaming would need the body
-        // streamed instead.
-        let body_bytes = match self.read_body_within_limits(&parts, body).await? {
-            Ok(bytes) => bytes,
-            Err(rejection) => return Ok(rejection),
+        // The URI and header limits apply as to any request. The body is
+        // streamed to the upstream as the HTTP/2 connection asks for it, so a
+        // client-streaming or bidirectional RPC flows message by message.
+        // `max_body_size` (or the route's own) bounds each gRPC message rather
+        // than the stream's total, as gRPC servers do, so a long stream is
+        // not cut off; grpc-web-text is base64 and can't be framed in flight,
+        // so it is limited in total instead.
+        if let Some(rejection) = self.check_request_head(&parts, &body, Some(usize::MAX)) {
+            return Ok(rejection);
+        }
+        let limit = self
+            .body_size_limit(&parts, parts.uri.path())
+            .map(|max| max as u64);
+        let is_web_text = parts
+            .headers
+            .get(http::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("application/grpc-web-text"));
+        let body = octopus_proxy::body::box_body(body);
+        let body = if is_web_text {
+            StreamingBody::new(body, limit)
+        } else {
+            StreamingBody::grpc(body, limit)
         };
+        let progress = body.progress();
 
         // Build the upstream request
         let upstream_uri: http::Uri = format!("{upstream_base}{upstream_path}")
@@ -1929,7 +1947,7 @@ impl RequestHandler {
         let mut upstream_req = Request::builder()
             .method(http::Method::POST)
             .uri(upstream_uri)
-            .body(Full::new(body_bytes))
+            .body(body.into_upstream_body())
             .map_err(|e| Error::InvalidRequest(format!("Failed to build upstream request: {e}")))?;
 
         // Copy headers
@@ -1946,14 +1964,14 @@ impl RequestHandler {
 
             tokio::time::timeout(
                 deadline_duration,
-                proxy.client().send_h2(upstream_req, &instance),
+                proxy.client().send_h2_body(upstream_req, &instance),
             )
             .await
         } else {
             // Default 30s timeout
             tokio::time::timeout(
                 std::time::Duration::from_secs(30),
-                proxy.client().send_h2(upstream_req, &instance),
+                proxy.client().send_h2_body(upstream_req, &instance),
             )
             .await
         };
@@ -1983,11 +2001,36 @@ impl RequestHandler {
                 Ok(response)
             }
             Ok(Err(e)) => {
-                error!(service = %service, error = %e, "gRPC upstream error");
-                let resp = octopus_protocols::GrpcHandler::error_response(
-                    octopus_protocols::grpc::status_codes::UNAVAILABLE,
-                    &format!("Upstream unavailable: {e}"),
-                )?;
+                // The request stream can fail on the client's side before the
+                // upstream answers: a message over the limit, or the client
+                // went away. Neither is the upstream's fault.
+                let (code, message) = match progress.outcome() {
+                    StreamOutcome::LimitExceeded => {
+                        warn!(service = %service, error = %e, "gRPC message over the size limit");
+                        (
+                            octopus_protocols::grpc::status_codes::RESOURCE_EXHAUSTED,
+                            match limit {
+                                Some(max) => format!("message larger than {max} bytes"),
+                                None => "message too large".to_string(),
+                            },
+                        )
+                    }
+                    StreamOutcome::ClientError => {
+                        warn!(service = %service, error = %e, "gRPC request stream broken off");
+                        (
+                            octopus_protocols::grpc::status_codes::CANCELLED,
+                            "request stream ended abnormally".to_string(),
+                        )
+                    }
+                    _ => {
+                        error!(service = %service, error = %e, "gRPC upstream error");
+                        (
+                            octopus_protocols::grpc::status_codes::UNAVAILABLE,
+                            format!("Upstream unavailable: {e}"),
+                        )
+                    }
+                };
+                let resp = octopus_protocols::GrpcHandler::error_response(code, &message)?;
                 Ok(resp.map(Either::Left))
             }
             Err(_) => {
@@ -2885,44 +2928,234 @@ mod tests {
         assert_eq!(received[0].body.len(), 16);
     }
 
-    /// A gRPC request's body is read within the limits before the upstream is
-    /// contacted (the upstream here does not exist: reaching it would be a
-    /// connection error, not 413).
-    #[tokio::test]
-    async fn grpc_request_body_is_bounded() {
+    // ---- gRPC request bodies stream, with a per-message limit ----
+
+    /// A gRPC message frame: uncompressed flag, 4-byte big-endian length,
+    /// payload.
+    fn grpc_frame(payload: &[u8]) -> Bytes {
+        let mut m = vec![0u8];
+        m.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        m.extend_from_slice(payload);
+        Bytes::from(m)
+    }
+
+    /// An HTTP/2 (prior knowledge) gRPC echo upstream. Each stream waits for
+    /// its first request frame, then answers and echoes every request frame
+    /// back as it arrives, ending with `grpc-status: 0` trailers.
+    async fn grpc_echo_upstream() -> std::net::SocketAddr {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            let mut body = req.into_body();
+                            let first = body.frame().await;
+                            let Some(Ok(first)) = first else {
+                                return Ok::<_, std::convert::Infallible>(
+                                    Response::builder()
+                                        .status(500)
+                                        .body(
+                                            http_body_util::Empty::<Bytes>::new()
+                                                .map_err(|never| match never {})
+                                                .boxed(),
+                                        )
+                                        .unwrap(),
+                                );
+                            };
+                            // Echo frames as they arrive, then the trailers.
+                            let frames = futures::stream::unfold(
+                                (Some(first), Some(body)),
+                                |(first, body)| async move {
+                                    if let Some(frame) = first {
+                                        if let Ok(data) = frame.into_data() {
+                                            return Some((
+                                                Ok::<_, hyper::Error>(http_body::Frame::data(data)),
+                                                (None, body),
+                                            ));
+                                        }
+                                    }
+                                    let mut body = body?;
+                                    match body.frame().await {
+                                        Some(Ok(frame)) => match frame.into_data() {
+                                            Ok(data) => Some((
+                                                Ok(http_body::Frame::data(data)),
+                                                (None, Some(body)),
+                                            )),
+                                            Err(_) => Some((
+                                                Ok(http_body::Frame::data(Bytes::new())),
+                                                (None, Some(body)),
+                                            )),
+                                        },
+                                        Some(Err(e)) => Some((Err(e), (None, None))),
+                                        None => {
+                                            let mut trailers = http::HeaderMap::new();
+                                            trailers.insert(
+                                                "grpc-status",
+                                                http::HeaderValue::from_static("0"),
+                                            );
+                                            Some((
+                                                Ok(http_body::Frame::trailers(trailers)),
+                                                (None, None),
+                                            ))
+                                        }
+                                    }
+                                },
+                            );
+                            Ok(Response::builder()
+                                .header(http::header::CONTENT_TYPE, "application/grpc")
+                                .body(http_body_util::StreamBody::new(frames).boxed())
+                                .unwrap())
+                        },
+                    );
+                    let _ = hyper::server::conn::http2::Builder::new(
+                        hyper_util::rt::TokioExecutor::new(),
+                    )
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service)
+                    .await;
+                });
+            }
+        });
+        addr
+    }
+
+    /// A handler routing `POST /pkg.Echo/Chat` to `upstream`, with request
+    /// limits of `max_body_size` bytes.
+    fn grpc_handler(upstream: std::net::SocketAddr, max_body_size: usize) -> RequestHandler {
         let mut handler = create_test_handler();
         let mut cluster = UpstreamCluster::new("up");
-        cluster.add_instance(UpstreamInstance::new("u1", "127.0.0.1", 1));
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            upstream.ip().to_string(),
+            upstream.port(),
+        ));
         handler.router.register_upstream(cluster);
         handler
             .router
             .add_route(
                 octopus_router::RouteBuilder::new()
                     .method(http::Method::POST)
-                    .path("/pkg.Svc/Call")
+                    .path("/pkg.Echo/Chat")
                     .upstream_name("up")
                     .build()
                     .unwrap(),
             )
             .unwrap();
-        limit_bodies_to(&mut handler, 64);
+        limit_bodies_to(&mut handler, max_body_size);
+        handler
+    }
 
-        for declared in [false, true] {
-            let mut req = Request::post("http://gateway.test/pkg.Svc/Call")
-                .header(http::header::CONTENT_TYPE, "application/grpc");
-            if declared {
-                req = req.header(http::header::CONTENT_LENGTH, 4096);
-            }
-            let resp = handler
-                .handle(req.body(chunked_body(4096)).unwrap())
+    /// A gRPC request whose body is fed through the returned sender.
+    fn grpc_call() -> (
+        tokio::sync::mpsc::Sender<Bytes>,
+        Request<
+            impl http_body::Body<Data = Bytes, Error = std::convert::Infallible> + Send + 'static,
+        >,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel::<Bytes>(4);
+        let frames = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|b| {
+                (
+                    Ok::<_, std::convert::Infallible>(http_body::Frame::data(b)),
+                    rx,
+                )
+            })
+        });
+        let req = Request::post("http://gateway.test/pkg.Echo/Chat")
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .body(http_body_util::StreamBody::new(frames))
+            .unwrap();
+        (tx, req)
+    }
+
+    /// Next data frame of a response body, within 5 seconds.
+    async fn next_data(body: &mut Body) -> Bytes {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_secs(5), body.frame())
                 .await
-                .unwrap();
-            assert_eq!(
-                resp.status(),
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "declared={declared}"
-            );
+                .expect("a frame within 5s (is the request body being buffered?)")
+                .expect("the stream is still open")
+                .expect("no stream error");
+            if let Ok(data) = frame.into_data() {
+                if !data.is_empty() {
+                    return data;
+                }
+            }
         }
+    }
+
+    /// A bidirectional RPC flows message by message: each message reaches the
+    /// upstream and its echo comes back before the client sends the next. A
+    /// gateway that buffered the request body would wait for the whole
+    /// stream and never answer.
+    #[tokio::test]
+    async fn grpc_bidirectional_stream_flows_message_by_message() {
+        let upstream = grpc_echo_upstream().await;
+        let handler = grpc_handler(upstream, 1024 * 1024);
+        let (tx, req) = grpc_call();
+
+        tx.send(grpc_frame(b"one")).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), handler.handle(req))
+            .await
+            .expect("the response head arrives while the request stream is open")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body();
+        assert_eq!(next_data(&mut body).await, grpc_frame(b"one"));
+
+        tx.send(grpc_frame(b"two")).await.unwrap();
+        assert_eq!(next_data(&mut body).await, grpc_frame(b"two"));
+        drop(tx);
+    }
+
+    /// `max_body_size` bounds each gRPC message, not the stream: many
+    /// messages under the limit pass even though their total is far over it.
+    #[tokio::test]
+    async fn grpc_limit_applies_per_message_not_per_stream() {
+        let upstream = grpc_echo_upstream().await;
+        let handler = grpc_handler(upstream, 64);
+        let (tx, req) = grpc_call();
+
+        tx.send(grpc_frame(&[b'x'; 32])).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), handler.handle(req))
+            .await
+            .expect("the response head arrives while the request stream is open")
+            .unwrap();
+        let mut body = resp.into_body();
+        let mut echoed = next_data(&mut body).await.len();
+        for _ in 0..19 {
+            tx.send(grpc_frame(&[b'x'; 32])).await.unwrap();
+            echoed += next_data(&mut body).await.len();
+        }
+        assert_eq!(
+            echoed,
+            20 * (5 + 32),
+            "20 messages, 740 bytes, through a 64-byte limit"
+        );
+    }
+
+    /// A message declaring a length over the limit is cut off at its prefix
+    /// and answered `RESOURCE_EXHAUSTED`, as a gRPC server would.
+    #[tokio::test]
+    async fn an_oversize_grpc_message_is_resource_exhausted() {
+        let upstream = grpc_echo_upstream().await;
+        let handler = grpc_handler(upstream, 64);
+        let (tx, req) = grpc_call();
+
+        tx.send(grpc_frame(&[b'x'; 1000])).await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(5), handler.handle(req))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("8"),
+            "RESOURCE_EXHAUSTED"
+        );
+        drop(tx);
     }
 
     #[tokio::test]

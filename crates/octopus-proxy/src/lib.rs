@@ -35,7 +35,8 @@ pub mod tracing_support;
 
 pub use audit::{AuditEvent, AuditEventType, AuditLogger};
 pub use body::{
-    full_body, BodyLimitExceeded, StreamOutcome, StreamProgress, StreamingBody, UpstreamBody,
+    full_body, BodyLimitExceeded, GrpcMessageTooLarge, StreamOutcome, StreamProgress,
+    StreamingBody, UpstreamBody,
 };
 pub use bulkhead::{Bulkhead, BulkheadConfig, BulkheadError, BulkheadPermit};
 pub use client::HttpClient;

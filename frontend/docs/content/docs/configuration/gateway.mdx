@@ -86,9 +86,10 @@ A client that disconnects mid-upload gets the upstream request aborted the same 
 counts against the upstream's circuit breaker.
 
 The paths that need the whole body in hand rather than streaming it, namely the admin API and the
-SSE and gRPC proxies, read it within the same limits: the URI, header and `Content-Length`
-checks apply first, and the body is read only up to `max_body_size` (or the route's own limit),
-with `413` beyond it.
+SSE proxy, read it within the same limits: the URI, header and `Content-Length` checks apply
+first, and the body is read only up to `max_body_size` (or the route's own limit), with `413`
+beyond it. gRPC request bodies stream, and the limit applies to each gRPC message (see
+[gRPC](/docs/protocols/grpc#message-size-limit)).
 
 ### Retries
 

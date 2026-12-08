@@ -52,6 +52,73 @@ pub struct BodyLimitExceeded {
     pub seen: u64,
 }
 
+/// A gRPC message in a streamed body declared a length over the limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("gRPC message of {length} bytes exceeds the maximum of {limit} bytes")]
+pub struct GrpcMessageTooLarge {
+    /// The maximum message size, in bytes.
+    pub limit: u64,
+    /// The length the message's prefix declared.
+    pub length: u64,
+}
+
+/// What a [`StreamingBody`] limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Limit {
+    None,
+    /// The total of the body's data bytes.
+    Total(u64),
+    /// The length of each gRPC message (the 5-byte length-prefixed framing of
+    /// `application/grpc`), whatever the body's total.
+    GrpcMessage(u64),
+}
+
+/// Tracks gRPC length-prefixed message framing across data frames: a 1-byte
+/// compressed flag and a 4-byte big-endian length, then that many bytes.
+#[derive(Debug, Default)]
+struct GrpcFraming {
+    /// Bytes of the current message prefix read so far.
+    prefix: [u8; 5],
+    prefix_len: usize,
+    /// Bytes of the current message body still to pass.
+    remaining: u64,
+}
+
+impl GrpcFraming {
+    /// Account for `data`; return the first declared message length over
+    /// `limit`, if any.
+    fn feed(&mut self, mut data: &[u8], limit: u64) -> Option<u64> {
+        while !data.is_empty() {
+            if self.remaining > 0 {
+                let n = usize::try_from(self.remaining)
+                    .unwrap_or(usize::MAX)
+                    .min(data.len());
+                self.remaining -= n as u64;
+                data = &data[n..];
+                continue;
+            }
+            let n = (5 - self.prefix_len).min(data.len());
+            self.prefix[self.prefix_len..self.prefix_len + n].copy_from_slice(&data[..n]);
+            self.prefix_len += n;
+            data = &data[n..];
+            if self.prefix_len == 5 {
+                let length = u64::from(u32::from_be_bytes([
+                    self.prefix[1],
+                    self.prefix[2],
+                    self.prefix[3],
+                    self.prefix[4],
+                ]));
+                if length > limit {
+                    return Some(length);
+                }
+                self.remaining = length;
+                self.prefix_len = 0;
+            }
+        }
+        None
+    }
+}
+
 /// What happened to a streamed body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StreamOutcome {
@@ -131,7 +198,8 @@ impl StreamProgress {
 /// [`StreamProgress`] handle records that so the caller can answer `413`.
 pub struct StreamingBody {
     inner: UpstreamBody,
-    limit: Option<u64>,
+    limit: Limit,
+    grpc: GrpcFraming,
     seen: u64,
     finished: bool,
     progress: StreamProgress,
@@ -151,9 +219,22 @@ impl StreamingBody {
     /// Stream `inner`, failing once more than `limit` data bytes have passed
     /// (`None` = no limit).
     pub fn new(inner: UpstreamBody, limit: Option<u64>) -> Self {
+        Self::with_limit(inner, limit.map_or(Limit::None, Limit::Total))
+    }
+
+    /// Stream a gRPC request body (`application/grpc` framing), failing with
+    /// [`GrpcMessageTooLarge`] once a message declares a length over
+    /// `max_message` bytes (`None` = no limit). The body's total is not
+    /// limited, so a long client-streaming or bidirectional RPC can run on.
+    pub fn grpc(inner: UpstreamBody, max_message: Option<u64>) -> Self {
+        Self::with_limit(inner, max_message.map_or(Limit::None, Limit::GrpcMessage))
+    }
+
+    fn with_limit(inner: UpstreamBody, limit: Limit) -> Self {
         Self {
             inner,
             limit,
+            grpc: GrpcFraming::default(),
             seen: 0,
             finished: false,
             progress: StreamProgress::default(),
@@ -202,14 +283,27 @@ impl Body for StreamingBody {
                         .inner
                         .bytes
                         .store(this.seen, Ordering::Release);
-                    if let Some(limit) = this.limit {
-                        if this.seen > limit {
-                            this.finished = true;
-                            this.progress.set(StreamOutcome::LimitExceeded);
-                            return Poll::Ready(Some(Err(Box::new(BodyLimitExceeded {
-                                limit,
-                                seen: this.seen,
-                            }))));
+                    match this.limit {
+                        Limit::None => {}
+                        Limit::Total(limit) => {
+                            if this.seen > limit {
+                                this.finished = true;
+                                this.progress.set(StreamOutcome::LimitExceeded);
+                                return Poll::Ready(Some(Err(Box::new(BodyLimitExceeded {
+                                    limit,
+                                    seen: this.seen,
+                                }))));
+                            }
+                        }
+                        Limit::GrpcMessage(limit) => {
+                            if let Some(length) = this.grpc.feed(data, limit) {
+                                this.finished = true;
+                                this.progress.set(StreamOutcome::LimitExceeded);
+                                return Poll::Ready(Some(Err(Box::new(GrpcMessageTooLarge {
+                                    limit,
+                                    length,
+                                }))));
+                            }
                         }
                     }
                 }
@@ -285,6 +379,56 @@ mod tests {
         assert!(body.collect().await.is_err());
         assert_eq!(progress.outcome(), StreamOutcome::ClientError);
         assert_eq!(progress.bytes(), 3);
+    }
+
+    /// A gRPC message frame: flag, 4-byte big-endian length, payload.
+    fn grpc_message(len: usize) -> Vec<u8> {
+        let mut m = vec![0u8];
+        m.extend_from_slice(&(len as u32).to_be_bytes());
+        m.extend(std::iter::repeat_n(b'm', len));
+        m
+    }
+
+    fn frames(chunks: Vec<Vec<u8>>) -> UpstreamBody {
+        let frames = chunks
+            .into_iter()
+            .map(|c| Ok::<_, BoxError>(Frame::data(Bytes::from(c))));
+        StreamBody::new(stream::iter(frames)).boxed_unsync()
+    }
+
+    /// Many messages under the limit pass, however large their total, and
+    /// whatever way they are split across frames.
+    #[tokio::test]
+    async fn grpc_messages_under_the_limit_pass_whatever_the_total() {
+        let mut wire = Vec::new();
+        for _ in 0..100 {
+            wire.extend(grpc_message(1000));
+        }
+        // Split at awkward points, including inside prefixes.
+        let chunks: Vec<Vec<u8>> = wire.chunks(7).map(<[u8]>::to_vec).collect();
+        let body = StreamingBody::grpc(frames(chunks), Some(1000));
+        let progress = body.progress();
+        let collected = body.collect().await.unwrap().to_bytes();
+        assert_eq!(collected.len(), wire.len());
+        assert_eq!(progress.outcome(), StreamOutcome::Complete);
+    }
+
+    /// A message declaring a length over the limit fails the stream at its
+    /// prefix, even when it is split across frames.
+    #[tokio::test]
+    async fn an_oversize_grpc_message_fails_the_stream() {
+        let mut wire = grpc_message(10);
+        wire.extend(grpc_message(2000));
+        let (head, tail) = wire.split_at(17); // inside the second prefix
+        let body = StreamingBody::grpc(frames(vec![head.to_vec(), tail.to_vec()]), Some(1000));
+        let progress = body.progress();
+        let err = body.collect().await.unwrap_err();
+        let too_large = err
+            .downcast_ref::<GrpcMessageTooLarge>()
+            .expect("message error");
+        assert_eq!(too_large.length, 2000);
+        assert_eq!(too_large.limit, 1000);
+        assert_eq!(progress.outcome(), StreamOutcome::LimitExceeded);
     }
 
     #[test]
