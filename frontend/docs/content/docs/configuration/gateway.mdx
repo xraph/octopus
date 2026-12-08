@@ -81,6 +81,11 @@ its method, URI and headers before a byte of the body goes upstream.
 A client that disconnects mid-upload gets the upstream request aborted the same way; neither case
 counts against the upstream's circuit breaker.
 
+A route can set its own limit: a FARP route-table entry's `max_body_size` replaces
+`gateway.max_body_size` for that route, raising or lowering it, in every case above. Other routes
+keep the gateway limit. With `request_limits.enabled: false`, no body limit applies, the route's
+included.
+
 ### Retries
 
 The proxy retries an attempt that fails with a connection error or timeout, or answers `408`,

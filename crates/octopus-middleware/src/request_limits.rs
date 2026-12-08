@@ -254,6 +254,20 @@ impl RequestLimits {
         uri: &http::Uri,
         headers: &http::HeaderMap,
     ) -> std::result::Result<(), LimitViolation> {
+        self.check_parts_with_body_limit(uri, headers, self.config.max_body_size)
+    }
+
+    /// [`check_parts`](Self::check_parts) with `max_body_size` in place of the
+    /// configured one, for a route that sets its own body limit.
+    ///
+    /// # Errors
+    /// Returns the first [`LimitViolation`] found.
+    pub fn check_parts_with_body_limit(
+        &self,
+        uri: &http::Uri,
+        headers: &http::HeaderMap,
+        max_body_size: usize,
+    ) -> std::result::Result<(), LimitViolation> {
         let uri_len = uri.to_string().len();
         if uri_len > self.config.max_uri_length {
             return Err(LimitViolation::UriTooLong {
@@ -275,10 +289,10 @@ impl RequestLimits {
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<usize>().ok())
         {
-            if len > self.config.max_body_size {
+            if len > max_body_size {
                 return Err(LimitViolation::BodyTooLarge {
                     len,
-                    max: self.config.max_body_size,
+                    max: max_body_size,
                 });
             }
         }
@@ -404,6 +418,23 @@ mod pre_buffer_tests {
         assert!(matches!(
             limits().check_parts(&uri, &headers),
             Err(LimitViolation::BodyTooLarge { .. })
+        ));
+    }
+
+    #[test]
+    fn a_route_body_limit_replaces_the_configured_one() {
+        let mut headers = HeaderMap::new();
+        headers.insert("content-length", HeaderValue::from_static("101"));
+        let uri: Uri = "/short".parse().unwrap();
+        // Raised: 101 bytes fits a 1000-byte route limit.
+        assert!(limits()
+            .check_parts_with_body_limit(&uri, &headers, 1000)
+            .is_ok());
+        // Lowered: 101 bytes is over a 50-byte route limit, and the violation
+        // reports the route's limit.
+        assert!(matches!(
+            limits().check_parts_with_body_limit(&uri, &headers, 50),
+            Err(LimitViolation::BodyTooLarge { len: 101, max: 50 })
         ));
     }
 

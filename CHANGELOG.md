@@ -11,6 +11,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
 - `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
 - `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
+- `RequestLimits::check_parts_with_body_limit` checks a request's head against a body limit other than the configured one.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
 
 ### Changed
@@ -21,6 +22,10 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
 - A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+
+### Fixed
+
+- A FARP route-table entry's `max_body_size` was stored on the route but never enforced: every request was held to `gateway.max_body_size`. It now replaces the gateway limit for that route, whether the body is declared, buffered or streamed, so a service can accept uploads larger than the gateway default on its own routes.
 
 ## [0.6.0] - 2026-12-07
 

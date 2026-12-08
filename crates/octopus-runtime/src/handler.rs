@@ -476,10 +476,14 @@ impl RequestHandler {
     /// IPv6 literal stays whole. Empty when no host is present. Host-agnostic
     /// routes match any value.
     fn request_host<B>(req: &Request<B>) -> String {
-        if let Some(h) = req.uri().host() {
+        Self::host_of(req.uri(), req.headers())
+    }
+
+    fn host_of(uri: &http::Uri, headers: &http::HeaderMap) -> String {
+        if let Some(h) = uri.host() {
             return octopus_router::host::normalize_request_host(h);
         }
-        req.headers()
+        headers
             .get("host")
             .and_then(|v| v.to_str().ok())
             .map(octopus_router::host::normalize_request_host)
@@ -947,16 +951,20 @@ impl RequestHandler {
         // Enforce the header-derived limits (URI, headers, Content-Length)
         // before reading any of the body, so an oversize declared body is
         // answered 413 without forwarding or buffering a byte of it.
+        // The body limit is the matched route's own `max_body_size` when it
+        // sets one, else the gateway's.
         let (parts, body) = req.into_parts();
-        if let Some(limits) = self.request_limits.as_deref() {
-            if let Err(violation) = limits.check_parts(&parts.uri, &parts.headers) {
+        let body_limit = self.body_limit(&parts, &path);
+        if let (Some(limits), Some(max)) = (self.request_limits.as_deref(), body_limit) {
+            if let Err(violation) =
+                limits.check_parts_with_body_limit(&parts.uri, &parts.headers, max)
+            {
                 warn!(%violation, "Rejecting request that exceeds gateway limits");
                 return Ok(limits.violation_response(&violation).map(Either::Left));
             }
             // A body whose length the transport knows without a
             // Content-Length header (HTTP/3 arrives collected) is checked too.
             if let Some(len) = http_body::Body::size_hint(&body).exact() {
-                let max = limits.max_body_size();
                 if len > max as u64 {
                     let violation = octopus_middleware::LimitViolation::BodyTooLarge {
                         len: usize::try_from(len).unwrap_or(usize::MAX),
@@ -974,10 +982,7 @@ impl RequestHandler {
         let stream = self.should_stream_body(&parts, &body, &path);
         let mut req = Request::from_parts(parts, Full::new(Bytes::new()));
         let streamed = if stream {
-            let limit = self
-                .request_limits
-                .as_deref()
-                .map(|l| l.max_body_size() as u64);
+            let limit = body_limit.map(|max| max as u64);
             debug!(
                 path = %path,
                 size_hint = ?http_body::Body::size_hint(&body).exact(),
@@ -989,7 +994,7 @@ impl RequestHandler {
                 limit,
             ))
         } else {
-            match self.buffer_body(body).await? {
+            match self.buffer_body(body, body_limit).await? {
                 Ok(bytes) => *req.body_mut() = Full::new(bytes),
                 Err(too_large) => return Ok(too_large),
             }
@@ -1295,15 +1300,33 @@ impl RequestHandler {
             .any(|mw| mw.needs_request_body(parts))
     }
 
-    /// Read a request body into memory, enforcing `max_body_size` frame by
-    /// frame. An oversize body yields the `413` response (as `Err`), and is
-    /// not read past the limit.
-    async fn buffer_body<B>(&self, body: B) -> Result<std::result::Result<Bytes, Response<Body>>>
+    /// The body limit for a request: its route's `max_body_size` when the
+    /// route sets one (FARP route tables do), else the gateway's. `None` when
+    /// request limits are off, in which case no body limit applies.
+    fn body_limit(&self, parts: &http::request::Parts, path: &str) -> Option<usize> {
+        let limits = self.request_limits.as_deref()?;
+        let host = Self::host_of(&parts.uri, &parts.headers);
+        let route_limit = self
+            .router
+            .find_route(&host, &parts.method, path)
+            .ok()
+            .and_then(|route| route.max_body_size);
+        Some(route_limit.unwrap_or_else(|| limits.max_body_size()))
+    }
+
+    /// Read a request body into memory, enforcing `limit` (from
+    /// [`body_limit`](Self::body_limit)) frame by frame. An oversize body
+    /// yields the `413` response (as `Err`), and is not read past the limit.
+    async fn buffer_body<B>(
+        &self,
+        body: B,
+        limit: Option<usize>,
+    ) -> Result<std::result::Result<Bytes, Response<Body>>>
     where
         B: http_body::Body<Data = Bytes>,
         B::Error: std::fmt::Display,
     {
-        let Some(limits) = self.request_limits.as_deref() else {
+        let (Some(limits), Some(max)) = (self.request_limits.as_deref(), limit) else {
             return Ok(Ok(body
                 .collect()
                 .await
@@ -1315,7 +1338,6 @@ impl RequestHandler {
         // so the header check cannot bound the body on its own. Accumulate
         // frame by frame and stop the moment the cap is passed, so an
         // oversize body is never fully held and its stream is not drained.
-        let max = limits.max_body_size();
         let mut buf = bytes::BytesMut::new();
         let mut body = std::pin::pin!(body);
 
@@ -2054,7 +2076,9 @@ impl RequestHandler {
                         if let Some(limits) = self.request_limits.as_deref() {
                             let violation = octopus_middleware::LimitViolation::BodyTooLarge {
                                 len: usize::try_from(received).unwrap_or(usize::MAX),
-                                max: limits.max_body_size(),
+                                max: route
+                                    .max_body_size
+                                    .unwrap_or_else(|| limits.max_body_size()),
                             };
                             return Ok(limits.violation_response(&violation));
                         }
@@ -3396,6 +3420,15 @@ mod tests {
         chain: Vec<Arc<dyn Middleware>>,
         buffer_route: bool,
     ) -> RequestHandler {
+        upload_handler_with(upstream, chain, buffer_route, None)
+    }
+
+    fn upload_handler_with(
+        upstream: std::net::SocketAddr,
+        chain: Vec<Arc<dyn Middleware>>,
+        buffer_route: bool,
+        route_max_body_size: Option<usize>,
+    ) -> RequestHandler {
         let router = Arc::new(Router::new());
         let mut cluster = UpstreamCluster::new("up");
         cluster.add_instance(UpstreamInstance::new(
@@ -3411,6 +3444,7 @@ mod tests {
                     .path("/upload")
                     .upstream_name("up")
                     .buffer_request_body(buffer_route)
+                    .max_body_size(route_max_body_size)
                     .build()
                     .unwrap(),
             )
@@ -3452,6 +3486,93 @@ mod tests {
             .iter()
             .map(|r| r.body.len())
             .collect()
+    }
+
+    /// A chunked upload of `chunks` x 1 KiB: no Content-Length and no exact
+    /// size hint, so only the limit applied while streaming can bound it.
+    fn chunked_upload(
+        chunks: usize,
+    ) -> Request<impl http_body::Body<Data = Bytes, Error = std::convert::Infallible>> {
+        let frames = (0..chunks).map(|_| {
+            Ok::<_, std::convert::Infallible>(http_body::Frame::data(Bytes::from(vec![b'c'; 1024])))
+        });
+        Request::builder()
+            .method(http::Method::POST)
+            .uri("http://gateway.test/upload")
+            .body(http_body_util::StreamBody::new(futures::stream::iter(
+                frames,
+            )))
+            .unwrap()
+    }
+
+    fn gateway_limit(max_body_size: usize) -> Option<octopus_middleware::RequestLimits> {
+        Some(octopus_middleware::RequestLimits::with_config(
+            octopus_middleware::RequestLimitsConfig {
+                max_body_size,
+                ..Default::default()
+            },
+        ))
+    }
+
+    /// A route's own `max_body_size` (set by FARP route tables) raises the
+    /// gateway limit for that route: declared and streamed bodies over the
+    /// gateway limit but within the route's pass through whole.
+    #[tokio::test]
+    async fn route_body_limit_raises_the_gateway_limit() {
+        let upstream = upload_upstream().await;
+        let mut handler = upload_handler_with(*upstream.address(), vec![], false, Some(256 * 1024));
+        handler.set_request_limits(gateway_limit(4 * 1024));
+
+        let mut declared = upload(64 * 1024);
+        declared
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, (64 * 1024).into());
+        let resp = handler.handle(declared).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let resp = handler.handle(chunked_upload(128)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        assert_eq!(
+            received_body_lens(&upstream).await,
+            vec![64 * 1024, 128 * 1024]
+        );
+    }
+
+    /// A route limit below the gateway's applies to every way a body can
+    /// arrive: declared up front, streamed, or buffered.
+    #[tokio::test]
+    async fn route_body_limit_lowers_the_gateway_limit() {
+        let upstream = upload_upstream().await;
+        let mut handler = upload_handler_with(*upstream.address(), vec![], false, Some(8 * 1024));
+        handler.set_request_limits(gateway_limit(1024 * 1024));
+
+        // Declared: rejected before anything is read or forwarded.
+        let mut declared = upload(16 * 1024);
+        declared
+            .headers_mut()
+            .insert(http::header::CONTENT_LENGTH, (16 * 1024).into());
+        let resp = handler.handle(declared).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Streamed: aborted once it passes the route's limit.
+        let resp = handler.handle(chunked_upload(16)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            received_body_lens(&upstream).await.is_empty(),
+            "no upstream request completed"
+        );
+
+        // Buffered (the route forces buffering): stopped at the limit too.
+        let mut handler = upload_handler_with(*upstream.address(), vec![], true, Some(8 * 1024));
+        handler.set_request_limits(gateway_limit(1024 * 1024));
+        let resp = handler.handle(chunked_upload(16)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Within the route's limit still goes through.
+        let resp = handler.handle(chunked_upload(4)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(received_body_lens(&upstream).await, vec![4 * 1024]);
     }
 
     /// A middleware that never reads the body lets a large one stream: it
