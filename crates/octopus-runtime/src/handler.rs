@@ -989,8 +989,11 @@ impl RequestHandler {
                 Some(q) => format!("{admin_path}?{q}"),
                 None => admin_path,
             };
-            let admin_body = match req.into_body().collect().await {
-                Ok(collected) => collected.to_bytes(),
+            // Read within the gateway's request limits, like any other body.
+            let (parts, body) = req.into_parts();
+            let admin_body = match self.read_body_within_limits(&parts, body).await {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(rejection)) => return Ok(rejection),
                 Err(e) => {
                     return Ok(Response::builder()
                         .status(StatusCode::BAD_REQUEST)
@@ -1041,25 +1044,8 @@ impl RequestHandler {
         // The route's own body limit, when it sets one, replaces the gateway's
         // in every check below and while the body streams.
         let body_max = self.body_size_limit(&parts, &path);
-        if let (Some(limits), Some(max)) = (self.request_limits.as_deref(), body_max) {
-            if let Err(violation) =
-                limits.check_parts_with_max_body(&parts.uri, &parts.headers, max)
-            {
-                warn!(%violation, "Rejecting request that exceeds gateway limits");
-                return Ok(limits.violation_response(&violation).map(Either::Left));
-            }
-            // A body whose length the transport knows without a
-            // Content-Length header (HTTP/3 arrives collected) is checked too.
-            if let Some(len) = http_body::Body::size_hint(&body).exact() {
-                if len > max as u64 {
-                    let violation = octopus_middleware::LimitViolation::BodyTooLarge {
-                        len: usize::try_from(len).unwrap_or(usize::MAX),
-                        max,
-                    };
-                    warn!(%violation, "Rejecting oversize request body");
-                    return Ok(limits.violation_response(&violation).map(Either::Left));
-                }
-            }
+        if let Some(rejection) = self.check_request_head(&parts, &body, body_max) {
+            return Ok(rejection);
         }
 
         // Stream the body to the upstream, or read it into memory. A streamed
@@ -1409,6 +1395,61 @@ impl RequestHandler {
         Some(route_max.unwrap_or_else(|| limits.max_body_size()))
     }
 
+    /// Check a request's head against the request limits before any of its
+    /// body is read: URI length, header size, a declared `Content-Length`
+    /// against `max` (see [`body_size_limit`](Self::body_size_limit)), and a
+    /// body length the transport knows without one. Returns the rejection
+    /// (`414`, `431` or `413`), or `None` when the request may proceed.
+    fn check_request_head<B>(
+        &self,
+        parts: &http::request::Parts,
+        body: &B,
+        max: Option<usize>,
+    ) -> Option<Response<Body>>
+    where
+        B: http_body::Body,
+    {
+        let (Some(limits), Some(max)) = (self.request_limits.as_deref(), max) else {
+            return None;
+        };
+        if let Err(violation) = limits.check_parts_with_max_body(&parts.uri, &parts.headers, max) {
+            warn!(%violation, "Rejecting request that exceeds gateway limits");
+            return Some(limits.violation_response(&violation).map(Either::Left));
+        }
+        if let Some(len) = body.size_hint().exact() {
+            if len > max as u64 {
+                let violation = octopus_middleware::LimitViolation::BodyTooLarge {
+                    len: usize::try_from(len).unwrap_or(usize::MAX),
+                    max,
+                };
+                warn!(%violation, "Rejecting oversize request body");
+                return Some(limits.violation_response(&violation).map(Either::Left));
+            }
+        }
+        None
+    }
+
+    /// Read a whole request body into memory within the request limits: the
+    /// head is checked first ([`check_request_head`](Self::check_request_head)),
+    /// then the body is read up to its limit ([`buffer_body`](Self::buffer_body)).
+    /// For paths that need the body in hand (the admin API, SSE and gRPC
+    /// proxies) and so cannot stream it. A rejection comes back as `Err`.
+    async fn read_body_within_limits<B>(
+        &self,
+        parts: &http::request::Parts,
+        body: B,
+    ) -> Result<std::result::Result<Bytes, Response<Body>>>
+    where
+        B: http_body::Body<Data = Bytes>,
+        B::Error: std::fmt::Display,
+    {
+        let max = self.body_size_limit(parts, parts.uri.path());
+        if let Some(rejection) = self.check_request_head(parts, &body, max) {
+            return Ok(Err(rejection));
+        }
+        self.buffer_body(body, max).await
+    }
+
     /// Read a request body into memory, enforcing `max` (see
     /// [`body_size_limit`](Self::body_size_limit)) frame by frame. An oversize
     /// body yields the `413` response (as `Err`), and is not read past the
@@ -1652,12 +1693,13 @@ impl RequestHandler {
         // Decompose request — preserve body for POST SSE
         let (parts, body) = req.into_parts();
 
-        // Collect the incoming body for forwarding (SSE request bodies are typically small)
-        let body_bytes = body
-            .collect()
-            .await
-            .map_err(|e| Error::Internal(format!("Failed to read SSE request body: {e}")))?
-            .to_bytes();
+        // Read the request body (for a POST SSE request) within the request
+        // limits before connecting upstream. SSE request bodies are small;
+        // it is the response that streams.
+        let body_bytes = match self.read_body_within_limits(&parts, body).await? {
+            Ok(bytes) => bytes,
+            Err(rejection) => return Ok(rejection),
+        };
 
         let mut upstream_builder = http::Request::builder()
             .method(&parts.method)
@@ -1864,16 +1906,15 @@ impl RequestHandler {
         // Build upstream gRPC headers
         let upstream_headers = octopus_protocols::grpc::build_grpc_upstream_headers(req.headers());
 
-        // Decompose the request — keep the streaming body
-        let (_parts, body) = req.into_parts();
+        let (parts, body) = req.into_parts();
 
-        // Collect body for HTTP/2 send (gRPC unary messages are small; streaming will need
-        // a different approach but this works for the common unary case)
-        let body_bytes = body
-            .collect()
-            .await
-            .map_err(|e| Error::InvalidRequest(format!("Failed to read gRPC body: {e}")))?
-            .to_bytes();
+        // Read the body within the request limits for the HTTP/2 send. gRPC
+        // unary messages are small; client streaming would need the body
+        // streamed instead.
+        let body_bytes = match self.read_body_within_limits(&parts, body).await? {
+            Ok(bytes) => bytes,
+            Err(rejection) => return Ok(rejection),
+        };
 
         // Build the upstream request
         let upstream_uri: http::Uri = format!("{upstream_base}{upstream_path}")
@@ -2723,6 +2764,159 @@ mod tests {
         for path in INTERNAL_PATHS {
             let resp = handler.handle(get(path)).await.unwrap();
             assert_ne!(resp.status(), StatusCode::NOT_FOUND, "Private {path}");
+        }
+    }
+
+    // ---- request limits on the paths that read the whole body ----
+
+    /// A body of `len` bytes in 1 KiB chunks with no Content-Length and no
+    /// exact size hint: only a limit applied while reading can bound it.
+    fn chunked_body(
+        len: usize,
+    ) -> http_body_util::StreamBody<
+        impl futures::Stream<
+            Item = std::result::Result<http_body::Frame<Bytes>, std::convert::Infallible>,
+        >,
+    > {
+        let frames = (0..len.div_ceil(1024)).map(move |i| {
+            let n = 1024.min(len - i * 1024);
+            Ok(http_body::Frame::data(Bytes::from(vec![b'b'; n])))
+        });
+        http_body_util::StreamBody::new(futures::stream::iter(frames))
+    }
+
+    fn limit_bodies_to(handler: &mut RequestHandler, max_body_size: usize) {
+        handler.set_request_limits(Some(octopus_middleware::RequestLimits::with_config(
+            octopus_middleware::RequestLimitsConfig {
+                max_body_size,
+                ..Default::default()
+            },
+        )));
+    }
+
+    /// The admin API reads its request body within the gateway's limits:
+    /// declared or not, an oversize body is answered 413 rather than read
+    /// whole. A body within the limit still reaches the admin handler.
+    #[tokio::test]
+    async fn admin_request_body_is_bounded() {
+        let mut handler = farp_test_handler();
+        handler.set_listener_role(ListenerRole::Private);
+        limit_bodies_to(&mut handler, 64);
+
+        let req = Request::post("/admin/api/routes")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(chunked_body(4096))
+            .unwrap();
+        let resp = handler.handle(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        let req = Request::post("/admin/api/routes")
+            .header(http::header::CONTENT_LENGTH, 4096)
+            .body(Full::new(Bytes::from(vec![b'b'; 4096])))
+            .unwrap();
+        let resp = handler.handle(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Within the limit: the admin API answers (here, rejecting the JSON).
+        let req = Request::post("/admin/api/routes")
+            .header(http::header::CONTENT_TYPE, "application/json")
+            .body(chunked_body(16))
+            .unwrap();
+        let resp = handler.handle(req).await.unwrap();
+        assert_ne!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// An SSE request's body is read within the limits before the upstream is
+    /// contacted; an oversize one gets 413 and never reaches the upstream.
+    #[tokio::test]
+    async fn sse_request_body_is_bounded() {
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("data: hi\n\n", "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+        let mut handler = create_test_handler();
+        let addr = *upstream.address();
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            addr.ip().to_string(),
+            addr.port(),
+        ));
+        handler.router.register_upstream(cluster);
+        handler
+            .router
+            .add_route(
+                octopus_router::RouteBuilder::new()
+                    .method(http::Method::POST)
+                    .path("/events")
+                    .upstream_name("up")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        limit_bodies_to(&mut handler, 64);
+
+        let sse = |body| {
+            Request::post("http://gateway.test/events")
+                .header(http::header::ACCEPT, "text/event-stream")
+                .body(body)
+                .unwrap()
+        };
+        let resp = handler.handle(sse(chunked_body(4096))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            upstream.received_requests().await.unwrap().is_empty(),
+            "an oversize SSE body never reaches the upstream"
+        );
+
+        let resp = handler.handle(sse(chunked_body(16))).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let received = upstream.received_requests().await.unwrap();
+        assert_eq!(received.len(), 1);
+        assert_eq!(received[0].body.len(), 16);
+    }
+
+    /// A gRPC request's body is read within the limits before the upstream is
+    /// contacted (the upstream here does not exist: reaching it would be a
+    /// connection error, not 413).
+    #[tokio::test]
+    async fn grpc_request_body_is_bounded() {
+        let mut handler = create_test_handler();
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new("u1", "127.0.0.1", 1));
+        handler.router.register_upstream(cluster);
+        handler
+            .router
+            .add_route(
+                octopus_router::RouteBuilder::new()
+                    .method(http::Method::POST)
+                    .path("/pkg.Svc/Call")
+                    .upstream_name("up")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        limit_bodies_to(&mut handler, 64);
+
+        for declared in [false, true] {
+            let mut req = Request::post("http://gateway.test/pkg.Svc/Call")
+                .header(http::header::CONTENT_TYPE, "application/grpc");
+            if declared {
+                req = req.header(http::header::CONTENT_LENGTH, 4096);
+            }
+            let resp = handler
+                .handle(req.body(chunked_body(4096)).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "declared={declared}"
+            );
         }
     }
 

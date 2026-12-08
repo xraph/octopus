@@ -85,6 +85,11 @@ its method, URI and headers before a byte of the body goes upstream.
 A client that disconnects mid-upload gets the upstream request aborted the same way; neither case
 counts against the upstream's circuit breaker.
 
+The paths that need the whole body in hand rather than streaming it, namely the admin API and the
+SSE and gRPC proxies, read it within the same limits: the URI, header and `Content-Length`
+checks apply first, and the body is read only up to `max_body_size` (or the route's own limit),
+with `413` beyond it.
+
 ### Retries
 
 The proxy retries an attempt that fails with a connection error or timeout, or answers `408`,
