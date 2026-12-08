@@ -1082,8 +1082,12 @@ impl ServerBuilder {
             }
         }
 
-        // Create HTTP client (connection pool is managed internally)
-        let client = HttpClient::with_timeout(config.gateway.request_timeout);
+        // Create the HTTP client and its upstream connection pool.
+        let pool = octopus_proxy::ConnectionPool::new(octopus_proxy::PoolConfig {
+            max_per_upstream: config.gateway.max_connections_per_upstream,
+            ..octopus_proxy::PoolConfig::default()
+        });
+        let client = HttpClient::new_with_config(Arc::new(pool), config.gateway.request_timeout);
 
         // Create proxy
         let proxy = Arc::new(HttpProxy::new(client, ProxyConfig::default()));
@@ -1678,6 +1682,7 @@ mod tests {
                 max_body_size: 10 * 1024 * 1024,
                 stream_request_bodies: true,
                 request_buffer_size: 1024 * 1024,
+                max_connections_per_upstream: 128,
                 request_limits: Default::default(),
                 tls: None,
                 compression: CompressionConfig::default(),

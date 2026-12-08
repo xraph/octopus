@@ -41,6 +41,13 @@ fn validate_gateway(config: &Config) -> Result<()> {
         return Err(Error::Config("max_body_size must be > 0".to_string()));
     }
 
+    // No connections would mean every proxied request waits until it times out.
+    if config.gateway.max_connections_per_upstream == 0 {
+        return Err(Error::Config(
+            "max_connections_per_upstream must be > 0".to_string(),
+        ));
+    }
+
     // A zero limit would reject every request, which is never the intent —
     // `enabled: false` is how you turn a limit off.
     let limits = &config.gateway.request_limits;
@@ -349,6 +356,7 @@ mod tests {
                 max_body_size: 1024 * 1024,
                 stream_request_bodies: true,
                 request_buffer_size: 1024 * 1024,
+                max_connections_per_upstream: 128,
                 request_limits: crate::types::RequestLimitsConfig::default(),
                 tls: None,
                 compression: CompressionConfig::default(),
@@ -492,6 +500,14 @@ mod tests {
     fn test_zero_body_size() {
         let mut config = minimal_config();
         config.gateway.max_body_size = 0;
+
+        assert!(validate_config(&config).is_err());
+    }
+
+    #[test]
+    fn test_zero_connections_per_upstream() {
+        let mut config = minimal_config();
+        config.gateway.max_connections_per_upstream = 0;
 
         assert!(validate_config(&config).is_err());
     }
