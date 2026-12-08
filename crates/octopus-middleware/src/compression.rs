@@ -115,17 +115,18 @@ impl Compression {
 
     /// Check if response should be compressed
     fn should_compress(&self, response: &Response<Body>) -> bool {
+        self.should_compress_headers(response.headers())
+    }
+
+    /// [`should_compress`](Self::should_compress) on response headers.
+    fn should_compress_headers(&self, headers: &http::HeaderMap) -> bool {
         // Check if already compressed
-        if response.headers().contains_key(header::CONTENT_ENCODING) {
+        if headers.contains_key(header::CONTENT_ENCODING) {
             return false;
         }
 
         // Check content type
-        if !self.should_compress_content_type(response.headers().get(header::CONTENT_TYPE)) {
-            return false;
-        }
-
-        true
+        self.should_compress_content_type(headers.get(header::CONTENT_TYPE))
     }
 
     /// Choose compression algorithm based on Accept-Encoding
@@ -228,6 +229,20 @@ impl Middleware for Compression {
         false
     }
 
+    /// Needs the body exactly when `call` reads it: a compressible, not yet
+    /// encoded response to a client that accepts a configured algorithm. (A
+    /// body under `min_size` is still read, then passed on uncompressed.)
+    fn needs_response_body(
+        &self,
+        req: &http::request::Parts,
+        resp: &http::response::Parts,
+    ) -> bool {
+        self.should_compress_headers(&resp.headers)
+            && self
+                .choose_algorithm(req.headers.get(header::ACCEPT_ENCODING))
+                .is_some()
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Get Accept-Encoding from request
         let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).cloned();
@@ -304,6 +319,46 @@ mod tests {
     use super::*;
     use http::StatusCode;
     use octopus_core::Error;
+
+    fn heads(
+        accept_encoding: Option<&str>,
+        status: u16,
+        response_headers: &[(&str, &str)],
+    ) -> (http::request::Parts, http::response::Parts) {
+        let mut req = http::Request::builder().uri("/");
+        if let Some(ae) = accept_encoding {
+            req = req.header(http::header::ACCEPT_ENCODING, ae);
+        }
+        let (req, ()) = req.body(()).unwrap().into_parts();
+        let mut resp = http::Response::builder().status(status);
+        for (name, value) in response_headers {
+            resp = resp.header(*name, *value);
+        }
+        let (resp, ()) = resp.body(()).unwrap().into_parts();
+        (req, resp)
+    }
+
+    #[test]
+    fn needs_the_response_body_only_to_compress_it() {
+        let mw = Compression::new();
+        let needs = |ae, headers: &[(&str, &str)]| {
+            let (req, resp) = heads(ae, 200, headers);
+            mw.needs_response_body(&req, &resp)
+        };
+        assert!(needs(Some("gzip"), &[("content-type", "application/json")]));
+        assert!(!needs(
+            Some("gzip"),
+            &[("content-type", "application/octet-stream")]
+        ));
+        assert!(!needs(None, &[("content-type", "application/json")]));
+        assert!(!needs(
+            Some("gzip"),
+            &[
+                ("content-type", "application/json"),
+                ("content-encoding", "gzip")
+            ]
+        ));
+    }
 
     #[derive(Debug)]
     struct TestHandler {

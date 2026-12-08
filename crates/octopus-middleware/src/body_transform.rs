@@ -190,6 +190,16 @@ impl Middleware for BodyTransform {
         !self.config.request_rules.is_empty()
     }
 
+    /// Response rules rewrite JSON response bodies; any other response
+    /// streams through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        resp: &http::response::Parts,
+    ) -> bool {
+        !self.config.response_rules.is_empty() && Self::is_json_content_type(&resp.headers)
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         let has_request_rules = !self.config.request_rules.is_empty();
         let has_response_rules = !self.config.response_rules.is_empty();
@@ -265,6 +275,41 @@ mod tests {
     use http::StatusCode;
     use http_body_util::BodyExt;
     use std::sync::Arc;
+
+    fn heads(
+        method: &str,
+        request_headers: &[(&str, &str)],
+        status: u16,
+        response_headers: &[(&str, &str)],
+    ) -> (http::request::Parts, http::response::Parts) {
+        let mut req = http::Request::builder().method(method).uri("/");
+        for (name, value) in request_headers {
+            req = req.header(*name, *value);
+        }
+        let (req, ()) = req.body(()).unwrap().into_parts();
+        let mut resp = http::Response::builder().status(status);
+        for (name, value) in response_headers {
+            resp = resp.header(*name, *value);
+        }
+        let (resp, ()) = resp.body(()).unwrap().into_parts();
+        (req, resp)
+    }
+
+    /// The body is needed only for a JSON response when response rules exist.
+    #[test]
+    fn needs_the_response_body_only_to_rewrite_json() {
+        let json = [("content-type", "application/json")];
+        let with_rules = BodyTransform::with_config(BodyTransformConfig {
+            response_rules: vec![BodyRule::RemoveField("secret".into())],
+            ..Default::default()
+        });
+        let (req, resp) = heads("GET", &[], 200, &json);
+        assert!(with_rules.needs_response_body(&req, &resp));
+        let (req, resp) = heads("GET", &[], 200, &[("content-type", "text/plain")]);
+        assert!(!with_rules.needs_response_body(&req, &resp));
+        let (req, resp) = heads("GET", &[], 200, &json);
+        assert!(!BodyTransform::new().needs_response_body(&req, &resp));
+    }
 
     #[derive(Debug)]
     struct EchoHandler;

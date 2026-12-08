@@ -113,6 +113,15 @@ impl Middleware for RequestId {
         false
     }
 
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, mut req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Check if request already has an ID
         let request_id = if let Some(existing_id) = req.headers().get(&self.header_name) {

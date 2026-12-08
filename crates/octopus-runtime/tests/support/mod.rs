@@ -1,11 +1,12 @@
-//! Shared harness for the request-body streaming tests: a mock upstream that
-//! drains and fingerprints request bodies, a gateway started from YAML, and
-//! generated (never stored) request bodies.
+//! Shared harness for the body streaming tests: a mock upstream that drains
+//! and fingerprints request bodies and can answer with a generated body, a
+//! gateway started from YAML, and generated (never stored) bodies.
 
 #![allow(dead_code)]
 
 use bytes::Bytes;
 use futures::stream;
+use http_body_util::combinators::BoxBody;
 use http_body_util::{BodyExt, Full, StreamBody};
 use hyper::body::{Frame, Incoming};
 use octopus_runtime::ServerBuilder;
@@ -69,7 +70,11 @@ impl Upstream {
 /// Start a mock upstream. It drains every request body, fingerprinting it as
 /// it goes, then answers with the status in `x-upstream-status` (default
 /// 200) after the delay in `x-upstream-delay-ms` (default none). The response
-/// body is `"<bytes> <fingerprint>"`.
+/// body is `"<bytes> <fingerprint>"`, or, when `x-upstream-respond-chunks: N`
+/// is set, a generated body of `N` chunks (see [`generated_body`]) with the
+/// content type in `x-upstream-content-type` (default
+/// `application/octet-stream`), sent with a `Content-Length` when
+/// `x-upstream-respond-sized` is set and chunked otherwise.
 pub async fn spawn_upstream() -> Upstream {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut up = Upstream {
@@ -98,7 +103,10 @@ pub async fn spawn_upstream() -> Upstream {
     up
 }
 
-async fn serve(state: Upstream, req: http::Request<Incoming>) -> http::Response<Full<Bytes>> {
+async fn serve(
+    state: Upstream,
+    req: http::Request<Incoming>,
+) -> http::Response<BoxBody<Bytes, Infallible>> {
     state.hits.fetch_add(1, Ordering::SeqCst);
     let header = |name: &str| {
         req.headers()
@@ -108,6 +116,13 @@ async fn serve(state: Upstream, req: http::Request<Incoming>) -> http::Response<
     };
     let status = header("x-upstream-status").unwrap_or(200) as u16;
     let delay = header("x-upstream-delay-ms").map(Duration::from_millis);
+    let respond_chunks = header("x-upstream-respond-chunks").map(|n| n as usize);
+    let respond_sized = req.headers().contains_key("x-upstream-respond-sized");
+    let content_type = req
+        .headers()
+        .get("x-upstream-content-type")
+        .cloned()
+        .unwrap_or_else(|| http::HeaderValue::from_static("application/octet-stream"));
 
     let mut body = req.into_body();
     let mut hasher = DefaultHasher::new();
@@ -124,7 +139,7 @@ async fn serve(state: Upstream, req: http::Request<Incoming>) -> http::Response<
                 // Truncated body: the gateway aborted the stream.
                 return http::Response::builder()
                     .status(400)
-                    .body(Full::new(Bytes::from_static(b"truncated")))
+                    .body(Full::new(Bytes::from_static(b"truncated")).boxed())
                     .unwrap();
             }
         }
@@ -136,9 +151,18 @@ async fn serve(state: Upstream, req: http::Request<Incoming>) -> http::Response<
     if let Some(delay) = delay {
         tokio::time::sleep(delay).await;
     }
+    if let Some(chunks) = respond_chunks {
+        let mut builder = http::Response::builder()
+            .status(status)
+            .header(http::header::CONTENT_TYPE, content_type);
+        if respond_sized {
+            builder = builder.header(http::header::CONTENT_LENGTH, chunks * CHUNK);
+        }
+        return builder.body(generated_body(chunks).boxed()).unwrap();
+    }
     http::Response::builder()
         .status(status)
-        .body(Full::new(Bytes::from(format!("{bytes} {fingerprint}"))))
+        .body(Full::new(Bytes::from(format!("{bytes} {fingerprint}"))).boxed())
         .unwrap()
 }
 
@@ -248,4 +272,53 @@ where
     let status = resp.status().as_u16();
     let body = resp.into_body().collect().await.unwrap().to_bytes();
     (status, String::from_utf8_lossy(&body).into_owned())
+}
+
+/// What a client received, without keeping the body.
+pub struct Received {
+    pub status: u16,
+    pub headers: http::HeaderMap,
+    /// Body bytes, and their fingerprint as [`fingerprint`] computes it.
+    pub bytes: u64,
+    pub fingerprint: u64,
+    /// The body ended with an error (cut off) rather than at its end.
+    pub truncated: bool,
+}
+
+/// Send a request and drain the response body frame by frame, fingerprinting
+/// it, so even a huge body is never held.
+pub async fn download<B>(req: http::Request<B>) -> Received
+where
+    B: http_body::Body + Send + 'static + Unpin,
+    B::Data: Send,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let resp = client::<B>().request(req).await.expect("request");
+    let status = resp.status().as_u16();
+    let headers = resp.headers().clone();
+    let mut body = resp.into_body();
+    let mut hasher = DefaultHasher::new();
+    let mut bytes = 0u64;
+    let mut truncated = false;
+    while let Some(frame) = body.frame().await {
+        match frame {
+            Ok(frame) => {
+                if let Some(data) = frame.data_ref() {
+                    hasher.write(data);
+                    bytes += data.len() as u64;
+                }
+            }
+            Err(_) => {
+                truncated = true;
+                break;
+            }
+        }
+    }
+    Received {
+        status,
+        headers,
+        bytes,
+        fingerprint: hasher.finish(),
+        truncated,
+    }
 }

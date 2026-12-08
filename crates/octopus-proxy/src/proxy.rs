@@ -226,13 +226,33 @@ impl HttpProxy {
     ///
     /// This is the only path that retries: a streamed body
     /// ([`proxy_streaming`](Self::proxy_streaming)) is sent once.
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
     pub async fn proxy_with_retry_timeout(
         &self,
         req: Request<Full<Bytes>>,
         upstream: &UpstreamInstance,
         timeout: Option<Duration>,
     ) -> Result<Response<Full<Bytes>>> {
+        let response = self
+            .proxy_with_retry_unbuffered(req, upstream, timeout)
+            .await?;
+        collect_response(response).await
+    }
+
+    /// [`proxy_with_retry_timeout`](Self::proxy_with_retry_timeout) without
+    /// reading the response body: the final attempt's response comes back
+    /// with the upstream's body still unread, for the caller to stream to the
+    /// client or collect. A retried attempt's body is dropped unread.
+    ///
+    /// The circuit breaker records the outcome when the response head
+    /// arrives; a body that fails afterwards does not count against the
+    /// upstream.
+    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
+    pub async fn proxy_with_retry_unbuffered(
+        &self,
+        req: Request<Full<Bytes>>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+    ) -> Result<Response<Incoming>> {
         let timeout = timeout.unwrap_or_else(|| self.client.timeout());
         // Check circuit breaker first
         if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
@@ -267,7 +287,6 @@ impl HttpProxy {
             1
         };
         let mut retry_ctx = RetryContext::new();
-        let mut last_result: Option<Result<Response<Full<Bytes>>>> = None;
 
         for attempt in 0..max_total_attempts {
             // Build request from saved parts
@@ -304,15 +323,6 @@ impl HttpProxy {
                     let status = response.status();
                     retry_ctx.record_status(status);
 
-                    // Collect body into Full<Bytes>
-                    let (resp_parts, resp_body) = response.into_parts();
-                    let resp_bytes = resp_body
-                        .collect()
-                        .await
-                        .map_err(|e| Error::UpstreamConnection(e.to_string()))?
-                        .to_bytes();
-                    let buffered_resp = Response::from_parts(resp_parts, Full::new(resp_bytes));
-
                     // Check if retryable
                     let is_retryable = self.config.enable_retry
                         && attempt < max_total_attempts - 1
@@ -327,7 +337,8 @@ impl HttpProxy {
                             "Retryable status code, will retry"
                         );
                         retry_ctx.record_attempt();
-                        last_result = Some(Ok(buffered_resp));
+                        // This attempt's body is never sent on: drop it unread.
+                        drop(response);
 
                         let backoff = self.retry_policy.calculate_backoff(attempt);
                         sleep(backoff).await;
@@ -340,7 +351,7 @@ impl HttpProxy {
                     if self.config.enable_circuit_breaker {
                         self.circuit_breaker.record_success(&upstream.id);
                     }
-                    return Ok(buffered_resp);
+                    return Ok(response);
                 }
                 Err(e) => {
                     let is_retryable = self.config.enable_retry
@@ -371,17 +382,14 @@ impl HttpProxy {
             }
         }
 
-        // All retries exhausted — return the last result
+        // Unreachable: the last attempt is never retryable, so the loop
+        // always returns from inside. Kept for a zero-attempt policy.
         if self.config.enable_circuit_breaker {
             self.circuit_breaker.record_failure(&upstream.id);
         }
-
-        match last_result {
-            Some(result) => result,
-            None => Err(Error::Internal(
-                "Retry loop completed with no result".to_string(),
-            )),
-        }
+        Err(Error::Internal(
+            "Retry loop completed with no result".to_string(),
+        ))
     }
 
     /// Proxy a request whose body is streamed to the upstream as it arrives.
@@ -396,13 +404,31 @@ impl HttpProxy {
     /// `max_body_size`, or the client went away), the error is returned
     /// without counting against the upstream's circuit breaker; the body's
     /// [`StreamProgress`](crate::body::StreamProgress) tells the caller which.
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
     pub async fn proxy_streaming(
         &self,
         req: Request<StreamingBody>,
         upstream: &UpstreamInstance,
         timeout: Option<Duration>,
     ) -> Result<Response<Full<Bytes>>> {
+        let response = self
+            .proxy_streaming_unbuffered(req, upstream, timeout)
+            .await?;
+        collect_response(response).await
+    }
+
+    /// [`proxy_streaming`](Self::proxy_streaming) without reading the
+    /// response body: it comes back unread, for the caller to stream to the
+    /// client or collect.
+    ///
+    /// The circuit breaker records the outcome when the response head
+    /// arrives, as for [`proxy_with_retry_unbuffered`](Self::proxy_with_retry_unbuffered).
+    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
+    pub async fn proxy_streaming_unbuffered(
+        &self,
+        req: Request<StreamingBody>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+    ) -> Result<Response<Incoming>> {
         if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
             warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
             return Err(Error::CircuitBreakerOpen(upstream.id.clone()));
@@ -421,24 +447,14 @@ impl HttpProxy {
             "Streaming request body to upstream (single attempt, no retry)"
         );
 
-        let result = match self
+        let result = self
             .client
             .send_body(
                 req.map(StreamingBody::into_upstream_body),
                 upstream,
                 timeout,
             )
-            .await
-        {
-            Ok(response) => {
-                let (parts, body) = response.into_parts();
-                body.collect()
-                    .await
-                    .map(|collected| Response::from_parts(parts, Full::new(collected.to_bytes())))
-                    .map_err(|e| Error::UpstreamConnection(e.to_string()))
-            }
-            Err(e) => Err(e),
-        };
+            .await;
 
         if self.config.enable_circuit_breaker {
             match &result {
@@ -617,6 +633,17 @@ impl std::fmt::Debug for HttpProxy {
             .field("retry_policy", &self.retry_policy)
             .finish()
     }
+}
+
+/// Read an upstream response body into memory.
+async fn collect_response(response: Response<Incoming>) -> Result<Response<Full<Bytes>>> {
+    let (parts, body) = response.into_parts();
+    let bytes = body
+        .collect()
+        .await
+        .map_err(|e| Error::UpstreamConnection(e.to_string()))?
+        .to_bytes();
+    Ok(Response::from_parts(parts, Full::new(bytes)))
 }
 
 #[cfg(test)]

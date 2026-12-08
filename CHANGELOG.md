@@ -4,13 +4,16 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
-Request bodies now stream to the upstream instead of being read into memory first, so an upload of any size passes through the gateway with bounded memory. A 5 GiB `max_body_size` no longer needs a gateway with 5 GiB of memory to spare. A 512 MiB upload through the gateway now grows the heap by about 3 MiB, where buffering it took about 1 GiB.
+Request bodies now stream to the upstream instead of being read into memory first, so an upload of any size passes through the gateway with bounded memory. A 5 GiB `max_body_size` no longer needs a gateway with 5 GiB of memory to spare. A 512 MiB upload through the gateway now grows the heap by about 3 MiB, where buffering it took about 1 GiB. Response bodies stream to the client the same way: a 512 MiB download grows the heap by about 3 MiB, where buffering it took about 1.3 GiB.
 
 ### Added
 
 - `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
 - `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
 - `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
+- `gateway.stream_response_bodies` (default `true`). An upstream response body is forwarded to the client as it arrives unless a middleware in the chain needs it. Set it to `false` to buffer every response as before.
+- `Middleware::needs_response_body`. Asked once the upstream's response head arrives; if no middleware returns `true`, the response runs back through the chain with an empty placeholder body and the upstream's body is attached after it. The default is `true`. Built-in middleware opts out unless it uses the body: compression for a response it will compress, caching for one it will store, deduplication for a request with an idempotency key, and body transforms with response rules for a JSON response.
+- `HttpProxy::proxy_with_retry_unbuffered` and `HttpProxy::proxy_streaming_unbuffered` return the upstream response with its body unread.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
 
 ### Changed
@@ -21,6 +24,8 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
 - A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+- Upstream response bodies stream to the client unless a middleware needs them. In the default chain that is compression: a successful, compressible (`text/*`, JSON, XML, JavaScript, or no `Content-Type`), not yet encoded response to a client that accepts a configured encoding is still buffered and compressed. Large binary downloads stream.
+- On a streamed response, an upstream failure after the response head has been sent cuts the client's response off instead of answering `502`. Latency in metrics and the activity log is measured to the response head, and a retried attempt's response body is dropped unread instead of being read. The circuit breaker records an attempt when its response head arrives, for buffered and streamed responses alike.
 
 ## [0.6.0] - 2026-12-07
 
