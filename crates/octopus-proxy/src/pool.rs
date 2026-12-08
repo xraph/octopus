@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, info, trace, warn};
 
@@ -77,13 +77,20 @@ async fn handshake_tls(
     spawn_http1_handshake(TokioIo::new(tls_stream)).await
 }
 
+/// How often a request waiting for a connection slot looks again for a pooled
+/// connection that has finished its previous response body.
+const IDLE_RECHECK_INTERVAL: Duration = Duration::from_millis(25);
+
 /// Connection pool configuration
 #[derive(Debug, Clone)]
 pub struct PoolConfig {
     /// Maximum idle connections per upstream
     pub max_idle_per_upstream: usize,
 
-    /// Maximum connections per upstream (includes idle + active)
+    /// Maximum open connections per upstream instance: connections handed
+    /// out for a request plus those pooled, including pooled connections
+    /// still finishing a response body. A request that finds none free waits
+    /// for one (bounded by its timeout).
     pub max_per_upstream: usize,
 
     /// Idle connection timeout
@@ -116,7 +123,29 @@ impl Default for PoolConfig {
     }
 }
 
+/// Counts a connection as handed out (`active`) for as long as it lives,
+/// whether it is returned to the pool or dropped on an error path.
+#[derive(Debug)]
+struct CheckoutGuard(Arc<AtomicU32>);
+
+impl CheckoutGuard {
+    fn new(active: &Arc<AtomicU32>) -> Self {
+        active.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(active))
+    }
+}
+
+impl Drop for CheckoutGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 /// HTTP/1.1 connection wrapper
+///
+/// A connection from [`ConnectionPool::get_connection`] holds one of its
+/// upstream's `max_per_upstream` slots until it is dropped, and counts as
+/// active until it is returned or dropped.
 #[derive(Debug)]
 pub struct PooledConnection {
     sender: http1::SendRequest<UpstreamBody>,
@@ -124,6 +153,10 @@ pub struct PooledConnection {
     last_used: Instant,
     total_uses: u32,
     upstream_key: UpstreamKey,
+    /// This connection's slot under `max_per_upstream`.
+    permit: Option<OwnedSemaphorePermit>,
+    /// Set while the connection is handed out for a request.
+    checkout: Option<CheckoutGuard>,
 }
 
 impl PooledConnection {
@@ -136,28 +169,31 @@ impl PooledConnection {
             last_used: now,
             total_uses: 0,
             upstream_key,
+            permit: None,
+            checkout: None,
         }
     }
 
-    /// Check if connection is still healthy
+    /// Whether the connection is past its idle timeout, lifetime or use
+    /// count, and so is retired rather than reused.
+    fn is_expired(&self, config: &PoolConfig) -> bool {
+        self.last_used.elapsed() > config.idle_timeout
+            || self.created_at.elapsed() > config.max_connection_lifetime
+            || self.total_uses >= config.max_connection_uses
+    }
+
+    /// Whether the connection can be kept in the pool: not expired and not
+    /// closed. It may still be finishing a response body; see
+    /// [`is_healthy`](Self::is_healthy) for whether it can take a request now.
+    fn is_reusable(&self, config: &PoolConfig) -> bool {
+        !self.is_expired(config) && !self.sender.is_closed()
+    }
+
+    /// Check if connection is still healthy: not expired, and ready to send
+    /// a request now (an HTTP/1.1 connection is not ready while the previous
+    /// response body is still being read).
     pub fn is_healthy(&self, config: &PoolConfig) -> bool {
-        // Check if connection is idle too long
-        if self.last_used.elapsed() > config.idle_timeout {
-            return false;
-        }
-
-        // Check if connection exceeded max lifetime
-        if self.created_at.elapsed() > config.max_connection_lifetime {
-            return false;
-        }
-
-        // Check if connection exceeded max uses
-        if self.total_uses >= config.max_connection_uses {
-            return false;
-        }
-
-        // Check if underlying connection is ready
-        self.sender.is_ready()
+        !self.is_expired(config) && self.sender.is_ready()
     }
 
     /// Mark connection as used
@@ -210,11 +246,15 @@ struct UpstreamPool {
     /// Idle connections ready for reuse
     idle_connections: Arc<Mutex<VecDeque<PooledConnection>>>,
 
-    /// Number of active connections
-    active_count: AtomicU32,
+    /// Number of connections handed out for a request
+    active_count: Arc<AtomicU32>,
 
-    /// Semaphore to limit max connections
+    /// One permit per open connection, up to `max_per_upstream`
     connection_limit: Arc<Semaphore>,
+
+    /// Signalled when a connection is returned to the idle queue, waking a
+    /// request waiting for a slot so it can take it
+    returned: Notify,
 
     /// Pool metrics
     metrics: PoolMetrics,
@@ -228,8 +268,9 @@ impl UpstreamPool {
     fn new(config: PoolConfig) -> Self {
         Self {
             idle_connections: Arc::new(Mutex::new(VecDeque::new())),
-            active_count: AtomicU32::new(0),
+            active_count: Arc::new(AtomicU32::new(0)),
             connection_limit: Arc::new(Semaphore::new(config.max_per_upstream)),
+            returned: Notify::new(),
             metrics: PoolMetrics::default(),
             config,
         }
@@ -326,6 +367,12 @@ impl ConnectionPool {
     }
 
     /// Get or create a connection for the upstream
+    ///
+    /// Hands out a pooled connection that is ready for a request, or opens a
+    /// new one if the upstream has fewer than `max_per_upstream` connections.
+    /// Otherwise waits until a pooled connection becomes ready or a connection
+    /// closes. The wait is not bounded here; callers bound the whole exchange
+    /// with their request timeout.
     pub async fn get_connection(&self, instance: &UpstreamInstance) -> Result<PooledConnection> {
         if !self.accepting.load(Ordering::Relaxed) {
             return Err(Error::UpstreamConnection(
@@ -336,19 +383,11 @@ impl ConnectionPool {
         let key = UpstreamKey::from_instance(instance);
         let pool = self.get_or_create_pool(&key);
 
-        // Try to acquire a connection slot (respects max_per_upstream limit)
-        let _permit = pool
-            .connection_limit
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| Error::UpstreamConnection(format!("Failed to acquire permit: {e}")))?;
-
-        // Try to get an idle connection first
-        if let Some(mut conn) = self.pop_idle_connection(&pool, &key).await {
-            if conn.is_healthy(&self.config) {
+        loop {
+            // A pooled connection already holds its own slot.
+            if let Some(mut conn) = self.pop_idle_connection(&pool, &key).await {
                 conn.mark_used();
-                pool.active_count.fetch_add(1, Ordering::Relaxed);
+                conn.checkout = Some(CheckoutGuard::new(&pool.active_count));
                 pool.metrics.record_reused();
 
                 trace!(
@@ -360,60 +399,86 @@ impl ConnectionPool {
                 );
 
                 return Ok(conn);
-            } else {
-                pool.metrics.record_retired();
-                debug!(
-                    upstream = %key.host,
-                    port = key.port,
-                    "Connection retired (unhealthy)"
-                );
             }
-        }
 
-        // No healthy idle connection, create a new one
-        let conn = self.create_connection(instance, &key, &pool).await?;
-        pool.active_count.fetch_add(1, Ordering::Relaxed);
-
-        Ok(conn)
-    }
-
-    /// Return a connection to the pool
-    pub async fn return_connection(&self, mut conn: PooledConnection) {
-        let key = conn.upstream_key.clone();
-
-        if let Some(pool) = self.pools.get(&key) {
-            pool.active_count.fetch_sub(1, Ordering::Relaxed);
-
-            // Check if connection is still healthy and pool has space
-            if conn.is_healthy(&self.config) && self.accepting.load(Ordering::Relaxed) {
-                let mut idle = pool.idle_connections.lock().await;
-
-                if idle.len() < self.config.max_idle_per_upstream {
-                    conn.last_used = Instant::now();
-                    idle.push_back(conn);
-
+            // Otherwise a new connection needs a free slot. With none free,
+            // wait for one to close, for a connection to be returned, or (as
+            // a pooled connection finishing a body does not signal) a short
+            // interval, then look again.
+            let permit = match pool.connection_limit.clone().try_acquire_owned() {
+                Ok(permit) => permit,
+                Err(tokio::sync::TryAcquireError::Closed) => {
+                    return Err(Error::UpstreamConnection(
+                        "Connection pool closed".to_string(),
+                    ));
+                }
+                Err(tokio::sync::TryAcquireError::NoPermits) => {
                     trace!(
                         upstream = %key.host,
                         port = key.port,
-                        idle_count = idle.len(),
-                        "Returned connection to pool"
+                        max = self.config.max_per_upstream,
+                        "Connection limit reached; waiting for a connection"
                     );
-                } else {
-                    pool.metrics.record_retired();
-                    debug!(
-                        upstream = %key.host,
-                        port = key.port,
-                        "Connection retired (pool full)"
-                    );
+                    tokio::select! {
+                        permit = pool.connection_limit.clone().acquire_owned() => permit
+                            .map_err(|e| Error::UpstreamConnection(format!("Failed to acquire permit: {e}")))?,
+                        () = pool.returned.notified() => continue,
+                        () = tokio::time::sleep(IDLE_RECHECK_INTERVAL) => continue,
+                    }
                 }
-            } else {
-                pool.metrics.record_retired();
-                debug!(
-                    upstream = %key.host,
-                    port = key.port,
-                    "Connection retired (unhealthy)"
-                );
-            }
+            };
+
+            let mut conn = self.create_connection(instance, &key, &pool).await?;
+            conn.permit = Some(permit);
+            conn.checkout = Some(CheckoutGuard::new(&pool.active_count));
+            return Ok(conn);
+        }
+    }
+
+    /// Return a connection to the pool
+    ///
+    /// The connection is pooled even if it is still finishing a response
+    /// body, and handed out again once that is done. One that is expired or
+    /// closed, or that doesn't fit in the idle queue, is dropped, freeing its
+    /// slot.
+    pub async fn return_connection(&self, mut conn: PooledConnection) {
+        let key = conn.upstream_key.clone();
+        // No longer handed out, whatever happens to it next.
+        conn.checkout = None;
+
+        let Some(pool) = self.pools.get(&key).map(|p| Arc::clone(p.value())) else {
+            return;
+        };
+
+        if !conn.is_reusable(&self.config) || !self.accepting.load(Ordering::Relaxed) {
+            pool.metrics.record_retired();
+            debug!(
+                upstream = %key.host,
+                port = key.port,
+                "Connection retired (expired or closed)"
+            );
+            return;
+        }
+
+        let mut idle = pool.idle_connections.lock().await;
+        if idle.len() < self.config.max_idle_per_upstream {
+            conn.last_used = Instant::now();
+            idle.push_back(conn);
+            trace!(
+                upstream = %key.host,
+                port = key.port,
+                idle_count = idle.len(),
+                "Returned connection to pool"
+            );
+            drop(idle);
+            pool.returned.notify_one();
+        } else {
+            pool.metrics.record_retired();
+            debug!(
+                upstream = %key.host,
+                port = key.port,
+                "Connection retired (pool full)"
+            );
         }
     }
 
@@ -472,7 +537,9 @@ impl ConnectionPool {
         Ok(PooledConnection::new(sender, key.clone()))
     }
 
-    /// Pop an idle connection if available
+    /// Take a pooled connection that is ready for a request. Expired and
+    /// closed connections are dropped on the way; ones still finishing a
+    /// response body stay pooled.
     async fn pop_idle_connection(
         &self,
         pool: &UpstreamPool,
@@ -480,17 +547,20 @@ impl ConnectionPool {
     ) -> Option<PooledConnection> {
         let mut idle = pool.idle_connections.lock().await;
 
-        // Try to find a healthy connection
-        while let Some(conn) = idle.pop_front() {
-            if conn.is_healthy(&self.config) {
-                return Some(conn);
-            } else {
+        for _ in 0..idle.len() {
+            let conn = idle.pop_front()?;
+            if !conn.is_reusable(&self.config) {
                 pool.metrics.record_retired();
                 debug!(
                     upstream = %key.host,
                     port = key.port,
-                    "Discarded unhealthy idle connection"
+                    "Discarded expired or closed idle connection"
                 );
+            } else if conn.sender.is_ready() {
+                return Some(conn);
+            } else {
+                // Still reading the previous response body.
+                idle.push_back(conn);
             }
         }
 
@@ -523,13 +593,14 @@ impl ConnectionPool {
                     let mut idle = pool.idle_connections.lock().await;
                     let original_len = idle.len();
 
-                    // Remove unhealthy connections
+                    // Remove expired and closed connections (one still
+                    // finishing a response body stays)
                     idle.retain(|conn| {
-                        let healthy = conn.is_healthy(&config);
-                        if !healthy {
+                        let keep = conn.is_reusable(&config);
+                        if !keep {
                             pool.metrics.record_retired();
                         }
-                        healthy
+                        keep
                     });
 
                     let removed = original_len - idle.len();
@@ -634,9 +705,10 @@ impl Default for ConnectionPool {
 /// Pool statistics
 #[derive(Debug, Clone)]
 pub struct PoolStats {
-    /// Number of idle connections available for reuse
+    /// Number of pooled connections, including ones still finishing a
+    /// response body before they can be reused
     pub idle_connections: usize,
-    /// Number of active connections currently in use
+    /// Number of connections handed out for a request and not yet returned
     pub active_connections: usize,
     /// Total connections created over the pool lifetime
     pub total_created: u64,
@@ -838,6 +910,241 @@ mod tests {
     async fn test_connection_pool_creation() {
         let pool = ConnectionPool::default();
         assert_eq!(pool.pool_count(), 0);
+    }
+
+    // ---- accounting and reuse, against a local HTTP/1.1 upstream ----
+
+    use crate::body::full_body;
+    use crate::client::HttpClient;
+    use http_body_util::BodyExt;
+
+    /// A keep-alive HTTP/1.1 upstream. `GET /fast` answers 200 with a short
+    /// body. `GET /hold` answers 200 and keeps its body open until `release`
+    /// fires. The returned counter counts accepted TCP connections.
+    async fn upstream(
+        release: Arc<Notify>,
+    ) -> (UpstreamInstance, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::AtomicUsize;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let release = Arc::clone(&release);
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(
+                        move |req: http::Request<hyper::body::Incoming>| {
+                            let release = Arc::clone(&release);
+                            async move {
+                                let body = if req.uri().path() == "/hold" {
+                                    let frames = futures::stream::unfold(
+                                        Some(release),
+                                        |release| async move {
+                                            let release = release?;
+                                            release.notified().await;
+                                            Some((
+                                                Ok::<_, std::convert::Infallible>(
+                                                    hyper::body::Frame::data(Bytes::from_static(
+                                                        b"held",
+                                                    )),
+                                                ),
+                                                None,
+                                            ))
+                                        },
+                                    );
+                                    http_body_util::StreamBody::new(frames).boxed_unsync()
+                                } else {
+                                    Full::new(Bytes::from_static(b"fast"))
+                                        .map_err(|never| match never {})
+                                        .boxed_unsync()
+                                };
+                                Ok::<_, std::convert::Infallible>(http::Response::new(body))
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+        (
+            UpstreamInstance::new("u", addr.ip().to_string(), addr.port()),
+            accepted,
+        )
+    }
+
+    fn get(path: &str) -> http::Request<UpstreamBody> {
+        http::Request::get(path)
+            .header(http::header::HOST, "upstream.test")
+            .body(full_body(Full::new(Bytes::new())))
+            .unwrap()
+    }
+
+    fn stats(pool: &ConnectionPool, instance: &UpstreamInstance) -> PoolStats {
+        pool.get_pool_stats(&UpstreamKey::from_instance(instance))
+            .unwrap()
+    }
+
+    /// Wait until the pool has a connection ready for a request (hyper marks
+    /// an HTTP/1.1 connection ready from its connection task, a moment after
+    /// the response body ends).
+    async fn settle() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    /// A connection whose response body was read to the end goes back to
+    /// work: it is not retired for being busy when the response head came in.
+    #[tokio::test]
+    async fn a_connection_is_reused_after_its_response_body_is_read() {
+        let (instance, accepted) = upstream(Arc::new(Notify::new())).await;
+        let pool = Arc::new(ConnectionPool::default());
+        let client = HttpClient::with_pool(Arc::clone(&pool));
+
+        for _ in 0..3 {
+            let resp = client
+                .send_body(get("/fast"), &instance, Duration::from_secs(5))
+                .await
+                .unwrap();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(&body[..], b"fast");
+            settle().await;
+        }
+
+        let s = stats(&pool, &instance);
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "one TCP connection");
+        assert_eq!(s.total_created, 1);
+        assert_eq!(s.total_reused, 2);
+        assert_eq!(s.active_connections, 0);
+        assert_eq!(s.idle_connections, 1);
+    }
+
+    /// A pooled connection still streaming a response body is never handed
+    /// out for another request; once its body ends it is reused.
+    #[tokio::test]
+    async fn a_connection_still_reading_a_body_is_not_handed_out() {
+        let release = Arc::new(Notify::new());
+        let (instance, accepted) = upstream(Arc::clone(&release)).await;
+        let pool = Arc::new(ConnectionPool::default());
+        let client = HttpClient::with_pool(Arc::clone(&pool));
+
+        let held = client
+            .send_body(get("/hold"), &instance, Duration::from_secs(5))
+            .await
+            .unwrap();
+        // Its connection is pooled but busy: a second request opens another.
+        let fast = client
+            .send_body(get("/fast"), &instance, Duration::from_secs(5))
+            .await
+            .unwrap();
+        fast.into_body().collect().await.unwrap();
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(stats(&pool, &instance).idle_connections, 2);
+
+        release.notify_one();
+        let body = held.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&body[..], b"held");
+        settle().await;
+
+        // Both connections are free again: two more requests open none.
+        for _ in 0..2 {
+            let resp = client
+                .send_body(get("/fast"), &instance, Duration::from_secs(5))
+                .await
+                .unwrap();
+            resp.into_body().collect().await.unwrap();
+        }
+        assert_eq!(accepted.load(Ordering::SeqCst), 2);
+        assert_eq!(stats(&pool, &instance).active_connections, 0);
+    }
+
+    /// A connection dropped on an error path is no longer counted as active.
+    #[tokio::test]
+    async fn active_count_is_released_when_a_request_fails() {
+        // Accepts, then closes every connection without answering.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                drop(stream);
+            }
+        });
+        let instance = UpstreamInstance::new("u", addr.ip().to_string(), addr.port());
+        let pool = Arc::new(ConnectionPool::default());
+        let client = HttpClient::with_pool(Arc::clone(&pool));
+
+        for _ in 0..3 {
+            assert!(client
+                .send_body(get("/"), &instance, Duration::from_secs(5))
+                .await
+                .is_err());
+        }
+        let s = stats(&pool, &instance);
+        assert!(s.total_created >= 1);
+        assert_eq!(s.active_connections, 0, "no phantom active connections");
+        assert_eq!(s.idle_connections, 0);
+    }
+
+    /// `max_per_upstream` bounds open connections: with the one slot taken, a
+    /// second request waits, and gets a connection once the first is done.
+    #[tokio::test]
+    async fn max_per_upstream_limits_open_connections() {
+        let release = Arc::new(Notify::new());
+        let (instance, accepted) = upstream(Arc::clone(&release)).await;
+        let pool = Arc::new(ConnectionPool::new(PoolConfig {
+            max_per_upstream: 1,
+            ..PoolConfig::default()
+        }));
+        let client = Arc::new(HttpClient::with_pool(Arc::clone(&pool)));
+
+        // The only connection streams a held body.
+        let held = client
+            .send_body(get("/hold"), &instance, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let waiting = {
+            let client = Arc::clone(&client);
+            let instance = instance.clone();
+            tokio::spawn(async move {
+                client
+                    .send_body(get("/fast"), &instance, Duration::from_secs(5))
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "second request waits for the slot");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+
+        // The held body ends; its connection takes the waiting request.
+        release.notify_one();
+        held.into_body().collect().await.unwrap();
+        let resp = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("waiting request proceeds")
+            .unwrap()
+            .unwrap();
+        resp.into_body().collect().await.unwrap();
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            1,
+            "the connection was reused"
+        );
+
+        // A dropped connection frees its slot for a new one.
+        let mut conn = pool.get_connection(&instance).await.unwrap();
+        let _ = conn.sender().is_ready();
+        drop(conn);
+        let conn = tokio::time::timeout(Duration::from_secs(2), pool.get_connection(&instance))
+            .await
+            .expect("slot freed by the dropped connection")
+            .unwrap();
+        drop(conn);
+        assert_eq!(stats(&pool, &instance).active_connections, 0);
     }
 
     #[tokio::test]
