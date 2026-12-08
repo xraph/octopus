@@ -2461,20 +2461,9 @@ mod tests {
             .unwrap()
     }
 
-    // With the `validation` feature the empty manifest (no checksum) is
-    // rejected, as it was before the metadata fallback existed.
-    #[cfg(feature = "validation")]
-    #[tokio::test(start_paused = true)]
-    async fn push_without_manifest_or_openapi_path_is_rejected_with_validation() {
-        let registry = Arc::new(SchemaRegistry::new());
-        let handler = FarpApiHandler::new(Arc::clone(&registry));
-        assert!(handler.handle(push_without_openapi_path()).await.is_err());
-        assert!(registry.get_service("web").is_err());
-    }
-
-    // Without it the empty manifest registers and no schema is invented from
-    // metadata that has no OpenAPI path.
-    #[cfg(not(feature = "validation"))]
+    // The empty manifest registers, with or without the `validation`
+    // feature, and no schema is invented from metadata that has no OpenAPI
+    // path.
     #[tokio::test(start_paused = true)]
     async fn push_without_manifest_or_openapi_path_registers_the_empty_manifest() {
         let registry = Arc::new(SchemaRegistry::new());
