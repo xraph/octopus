@@ -37,6 +37,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
 - The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
 - A request that arrived over HTTP/3 was forwarded to the upstream marked as HTTP/3, which hyper's HTTP/1.1 client rejects with a panic in the connection task, so every HTTP/3 request to an HTTP/1.1 upstream failed with `502`. Upstream requests now always go out as HTTP/1.1 (HTTP/1.0 is kept).
+- The admin API and the SSE and gRPC proxies read request bodies without any limit. They bypassed the request limits entirely (URI length and header size as well as `max_body_size`), so a large or endless body on one of them was read into memory whole. They now apply the same checks as every other request, reading the body only up to `max_body_size`, or the route's own limit, and answering `413` beyond it. An oversize SSE or gRPC request body no longer reaches the upstream.
 
 ## [0.6.0] - 2026-12-07
 
