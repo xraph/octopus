@@ -4,6 +4,12 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-08
+
+### Fixed
+
+- The 0.6.1 image did not start: `octopus` exited with `GLIBC_2.38 not found` on both `linux/amd64` and `linux/arm64`. The builder had moved to `rust:1.95-slim`, which is Debian trixie, while the runtime stage is `debian:bookworm-slim` (glibc 2.36). The builder is now pinned to `rust:1.95-slim-bookworm`, and the image build runs `octopus --version` on the runtime base, so a binary that cannot load there fails the build instead of the deploy.
+
 ## [0.6.1] - 2026-12-08
 
 0.6.0 was tagged but never published: its Apple Silicon macOS build could not get a runner, so the release published nothing. 0.6.1 carries everything listed under 0.6.0, plus the changes below.
