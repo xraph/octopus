@@ -92,6 +92,11 @@ impl fmt::Debug for Timeout {
 
 #[async_trait]
 impl Middleware for Timeout {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         match timeout(self.config.request_timeout, next.run(req)).await {
             Ok(result) => result,

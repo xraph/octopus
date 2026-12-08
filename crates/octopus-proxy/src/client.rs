@@ -1,5 +1,6 @@
 //! HTTP client for making requests to upstream services using connection pooling
 
+use crate::body::{full_body, UpstreamBody};
 use crate::pool::ConnectionPool;
 use bytes::Bytes;
 use http::{Request, Response};
@@ -12,6 +13,23 @@ use tracing::{debug, trace};
 
 /// Body type alias
 pub type Body = Full<Bytes>;
+
+/// Connections tried for one request when pooled connections turn out to be
+/// closed before the request could be written to them.
+pub const MAX_UNSENT_ATTEMPTS: usize = 3;
+
+/// Render an error with its sources, so a body error wrapped by hyper
+/// ("error from user's Body stream") keeps its cause in the message.
+fn error_chain(e: &(dyn std::error::Error + 'static)) -> String {
+    let mut out = e.to_string();
+    let mut source = e.source();
+    while let Some(s) = source {
+        out.push_str(": ");
+        out.push_str(&s.to_string());
+        source = s.source();
+    }
+    out
+}
 
 /// HTTP client for upstream requests with connection pooling
 #[derive(Clone)]
@@ -58,11 +76,33 @@ impl HttpClient {
         }
     }
 
-    /// Send a request to an upstream instance using a pooled connection
+    /// Send a buffered request to an upstream instance using a pooled
+    /// connection, bounded by the client's default timeout.
     pub async fn send(
         &self,
         req: Request<Body>,
         upstream: &UpstreamInstance,
+    ) -> Result<Response<Incoming>> {
+        self.send_body(req.map(full_body), upstream, self.timeout)
+            .await
+    }
+
+    /// Send a request carrying any upstream body, buffered or streamed, using a
+    /// pooled connection, bounded by `timeout`.
+    ///
+    /// The timeout covers getting a connection, writing the request (for a
+    /// streamed body, all of it) and receiving the response head; the caller
+    /// reads the response body afterwards.
+    ///
+    /// The request is written at most once. If a pooled connection turns out to
+    /// be closed and hyper hands the request back unsent, it goes out on
+    /// another connection (up to [`MAX_UNSENT_ATTEMPTS`] connections). That is
+    /// safe for a streamed body too, because none of it has been read yet.
+    pub async fn send_body(
+        &self,
+        req: Request<UpstreamBody>,
+        upstream: &UpstreamInstance,
+        timeout: Duration,
     ) -> Result<Response<Incoming>> {
         trace!(
             upstream = %upstream.id,
@@ -71,14 +111,39 @@ impl HttpClient {
             "Sending request to upstream"
         );
 
-        // Get a pooled connection
-        let mut pooled_conn = self.pool.get_connection(upstream).await?;
+        let exchange = async {
+            let mut req = req;
+            let mut connections = 0;
+            loop {
+                connections += 1;
+                let mut pooled_conn = self.pool.get_connection(upstream).await?;
+                match pooled_conn.sender().try_send_request(req).await {
+                    Ok(resp) => {
+                        // Return the connection to the pool for reuse.
+                        self.pool.return_connection(pooled_conn).await;
+                        return Ok(resp);
+                    }
+                    Err(mut e) => match e.take_message() {
+                        Some(unsent) if connections < MAX_UNSENT_ATTEMPTS => {
+                            // Nothing was written: drop this connection and try
+                            // the request on another one.
+                            debug!(
+                                upstream = %upstream.id,
+                                error = %e.error(),
+                                "Pooled connection unusable, request not sent; trying another connection"
+                            );
+                            req = unsent;
+                        }
+                        _ => {
+                            // The connection is dropped, not returned to the pool.
+                            return Err(Error::UpstreamConnection(error_chain(&e.into_error())));
+                        }
+                    },
+                }
+            }
+        };
 
-        // Send request with timeout
-        let result =
-            tokio::time::timeout(self.timeout, pooled_conn.sender().send_request(req)).await;
-
-        let response = match result {
+        match tokio::time::timeout(timeout, exchange).await {
             Ok(Ok(resp)) => {
                 debug!(
                     upstream = %upstream.id,
@@ -93,25 +158,17 @@ impl HttpClient {
                     error = %e,
                     "Upstream request failed"
                 );
-                Err(Error::UpstreamConnection(e.to_string()))
+                Err(e)
             }
             Err(_) => {
                 debug!(
                     upstream = %upstream.id,
-                    timeout_secs = self.timeout.as_secs(),
+                    timeout_ms = timeout.as_millis(),
                     "Request timeout"
                 );
                 Err(Error::UpstreamTimeout)
             }
-        };
-
-        // Return connection to pool (only if successful)
-        if response.is_ok() {
-            self.pool.return_connection(pooled_conn).await;
         }
-        // If error, connection is dropped (not returned to pool)
-
-        response
     }
 
     /// Send a request via HTTP/2 (for gRPC and HTTP/2 upstreams)

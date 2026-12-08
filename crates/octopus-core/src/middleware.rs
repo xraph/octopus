@@ -25,6 +25,25 @@ pub trait Middleware: Send + Sync + fmt::Debug {
     ///
     /// Returns the HTTP response or an error
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>>;
+
+    /// Whether this middleware reads, replaces or replays the body of a
+    /// request with these `parts` (method, URI, headers, extensions).
+    ///
+    /// The gateway streams large request bodies straight to the upstream
+    /// rather than holding them in memory. A streamed request still runs
+    /// through the middleware chain, but `req` carries an **empty**
+    /// placeholder body; the real one is forwarded after the chain. If any
+    /// middleware in the chain returns `true` for a request, that request's
+    /// body is buffered instead (up to `max_body_size`) and every middleware
+    /// sees it, as before streaming existed. Calling `next.run` more than once
+    /// (to retry) also needs a buffered body.
+    ///
+    /// Defaults to `true`, so a middleware written without streaming in mind
+    /// keeps seeing the body. Return `false` when the middleware never looks at
+    /// or replaces the request body, so large uploads can stream through it.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        true
+    }
 }
 
 /// Type alias for the final handler function

@@ -6,10 +6,14 @@ use serde_json::Value;
 use std::path::PathBuf;
 
 /// A config that uses every key added for host-scoped routes, the private
-/// admin listener, machine auth and multi-host FARP binding.
+/// admin listener, machine auth, multi-host FARP binding and request body
+/// streaming.
 const CONFIG: &str = r#"
 gateway:
   listen: "0.0.0.0:8080"
+  max_body_size: 5368709120
+  stream_request_bodies: true
+  request_buffer_size: 1048576
 admin:
   listen: "0.0.0.0:9090"
   require_auth: true
@@ -26,6 +30,8 @@ routes:
     upstream: lp-billing-8080
     strip_prefix: /billing
     priority: 0
+    timeout: 30m
+    buffer_request_body: false
 farp:
   enabled: true
   registration_token: "s3cret"

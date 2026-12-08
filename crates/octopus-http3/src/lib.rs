@@ -8,10 +8,9 @@
 //!
 //! An `h3` request body arrives as a stream of QUIC frames, not as an
 //! `http_body::Body`. This listener collects it into `Full<Bytes>` before
-//! dispatching. That matches what the TCP path already does — the gateway
-//! buffers every request body before the middleware chain, and the SSE and
-//! gRPC paths collect theirs too — so no streaming behaviour is lost relative
-//! to HTTP/2. Response bodies *are* streamed frame by frame.
+//! dispatching, so unlike the TCP path, which streams large request bodies to
+//! the upstream, an HTTP/3 request body is held in memory whole. Response
+//! bodies *are* streamed frame by frame.
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use http::{Request, Response};
@@ -167,8 +166,8 @@ where
     <H::Body as HttpBody>::Error: Send,
     S: h3::quic::BidiStream<Bytes>,
 {
-    // Collect the request body. See the module docs: the gateway buffers every
-    // request body on the TCP path too, so this loses nothing relative to h2.
+    // Collect the request body. See the module docs: unlike the TCP path, an
+    // HTTP/3 body is held in memory whole before dispatch.
     let mut body = BytesMut::new();
     loop {
         match stream.recv_data().await {

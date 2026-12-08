@@ -134,8 +134,19 @@
         },
         "max_body_size": {
           "type": "integer",
-          "description": "Maximum request body size in bytes",
+          "description": "Maximum request body size in bytes, enforced whether the body is buffered or streamed (413 when exceeded)",
           "default": 10485760,
+          "minimum": 0
+        },
+        "stream_request_bodies": {
+          "type": "boolean",
+          "description": "Stream request bodies larger than request_buffer_size, or of unknown length, to the upstream instead of buffering them. Streamed bodies are sent once, without retry. false buffers every body.",
+          "default": true
+        },
+        "request_buffer_size": {
+          "type": "integer",
+          "description": "Largest request body of known length, in bytes, that is buffered (and so can be retried) rather than streamed",
+          "default": 1048576,
           "minimum": 0
         },
         "tls": {
@@ -489,6 +500,11 @@
           "type": "string",
           "description": "Per-route request timeout override",
           "pattern": "^[0-9]+(ms|s|m|h)$"
+        },
+        "buffer_request_body": {
+          "type": "boolean",
+          "description": "Always buffer this route's request bodies in memory (up to gateway.max_body_size) instead of streaming large ones, so they can be retried",
+          "default": false
         },
         "rate_limit": {
           "$ref": "#/definitions/RouteRateLimitConfig"

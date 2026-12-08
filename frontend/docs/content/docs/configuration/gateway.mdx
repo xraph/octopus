@@ -1,6 +1,6 @@
 ---
 title: Gateway
-description: The gateway section. Listen address, worker threads, request and shutdown timeouts, body size limits, internal route prefix, SNI enforcement, health probes, and response compression.
+description: The gateway section. Listen address, worker threads, request and shutdown timeouts, body size limits and request body streaming, internal route prefix, SNI enforcement, health probes, and response compression.
 ---
 
 import { Callout } from 'fumadocs-ui/components/callout';
@@ -18,6 +18,8 @@ gateway:
   shutdown_timeout: 30s
   pre_stop_delay: 5s
   max_body_size: 10485760
+  stream_request_bodies: true
+  request_buffer_size: 1048576
   internal_route_prefix: "__"
   enforce_sni_check: true
 ```
@@ -28,10 +30,12 @@ gateway:
 | --- | --- | --- | --- |
 | `listen` | socket address | none | Address and port to bind, e.g. `0.0.0.0:8080`. **Required.** |
 | `workers` | integer | `0` | Worker threads. `0` means auto (derive from CPUs). |
-| `request_timeout` | duration | `30s` | Per-request timeout. Must be greater than zero. |
+| `request_timeout` | duration | `30s` | Default bound on each upstream attempt: getting a connection, sending the request (for a streamed upload, the whole body) and receiving the response head. A route's `timeout` replaces it. Must be greater than zero. See [Request bodies](#request-bodies). |
 | `shutdown_timeout` | duration | `30s` | Graceful shutdown window to drain in-flight requests. |
 | `pre_stop_delay` | duration | `5s` | Delay after SIGTERM before the listener stops accepting new connections. Gives Kubernetes time to mark the pod NotReady. Set to `0s` to disable (e.g. when a `preStop` hook owns the delay). |
-| `max_body_size` | integer (bytes) | `10485760` (10 MiB) | Maximum request body size. Must be greater than zero. |
+| `max_body_size` | integer (bytes) | `10485760` (10 MiB) | Maximum request body size, enforced whether the body is buffered or streamed. A `Content-Length` over the limit gets `413` before anything is forwarded; a body without one is counted as it streams. `gateway.request_limits.max_body_size` overrides it. Must be greater than zero. See [Request bodies](#request-bodies). |
+| `stream_request_bodies` | boolean | `true` | Stream request bodies larger than `request_buffer_size`, or of unknown length, to the upstream instead of reading them into memory. `false` buffers every body, as earlier releases did. |
+| `request_buffer_size` | integer (bytes) | `1048576` (1 MiB) | Largest body of known length that is buffered rather than streamed. Buffered bodies can be retried; streamed ones are sent once. |
 | `tls` | object | none | TLS listener configuration. See [TLS](/docs/configuration/tls). |
 | `compression` | object | enabled | Response compression. See [below](#compression). |
 | `internal_route_prefix` | string | `"__"` | Prefix for built-in internal endpoints (admin, metrics, FARP), e.g. `/__admin`, `/__metrics`. With `admin.listen` set, those endpoints move to the admin port and this port routes the paths like any other. See [Admin](/docs/configuration/admin#private-admin-listener). |
@@ -44,6 +48,74 @@ gateway:
   respectively. See [Kubernetes](/docs/kubernetes) and [Security](/docs/security) for the
   operational background.
 </Callout>
+
+## Request bodies
+
+Octopus streams request bodies to the upstream rather than holding them in memory, so an upload
+of any size passes through with memory bounded by a few transport buffers. A body is
+**buffered** (read into memory first) when any of these holds, and **streamed** otherwise:
+
+- its length is known up front (a `Content-Length` header, or an HTTP/3 body) and is at most
+  `request_buffer_size`, including empty bodies;
+- `stream_request_bodies` is `false`;
+- the request goes to an internal endpoint that reads the body (admin API, FARP registration);
+- its route sets [`buffer_request_body: true`](/docs/configuration/routes);
+- a middleware in the chain needs the body: the GraphQL layer on its endpoint, and, when you
+  build the chain yourself, the WAF with body inspection, request body transforms, and the retry
+  middleware. Custom middleware buffers unless it opts out (see
+  [Middleware](/docs/configuration/middleware#request-bodies)).
+
+A streamed request still runs the whole middleware chain (auth, rate limits, CORS, scripts) on
+its method, URI and headers before a byte of the body goes upstream.
+
+### Size limit
+
+`max_body_size` applies to both shapes:
+
+| Case | Result |
+| --- | --- |
+| `Content-Length` over the limit | `413` before anything is read or forwarded. |
+| Buffered body grows past the limit (no `Content-Length`) | `413`; the body is not read further. |
+| Streamed body grows past the limit (no `Content-Length`) | The upstream request is aborted (the upstream sees a truncated body and the connection closes) and the client gets `413`. |
+
+A client that disconnects mid-upload gets the upstream request aborted the same way; neither case
+counts against the upstream's circuit breaker.
+
+### Retries
+
+The proxy retries an attempt that fails with a connection error or timeout, or answers `408`,
+`429`, `502`, `503` or `504`, for idempotent methods (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`,
+`TRACE`), up to 3 retries with exponential backoff. Only **buffered** bodies are retried, because
+a streamed body cannot be replayed once sent:
+
+| Body | Retried |
+| --- | --- |
+| None, or known length ≤ `request_buffer_size` | Yes |
+| Known length > `request_buffer_size` | No, sent once |
+| Unknown length (chunked, HTTP/2 without `Content-Length`) | No, sent once |
+| Any size, on a route with `buffer_request_body: true` | Yes (buffered up to `max_body_size`) |
+
+Either way, a request that a closed keep-alive connection hands back unsent goes out on another
+connection; that is not a retry, since none of the body has been read.
+
+### Timeouts
+
+Each upstream attempt is bounded by the route's `timeout`, or by `request_timeout` when the route
+has none. For a streamed upload the bound covers sending the whole body, so give upload routes a
+`timeout` long enough for the slowest expected upload; `request_timeout` then keeps bounding every
+other route:
+
+```yaml
+gateway:
+  max_body_size: 5368709120   # 5 GiB
+  request_timeout: 30s
+
+routes:
+  - path: /api/v1/files
+    upstream: blobs
+    methods: [POST, PUT]
+    timeout: 30m              # long uploads on this route only
+```
 
 ## Probes
 

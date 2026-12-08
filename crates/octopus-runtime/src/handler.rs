@@ -15,7 +15,7 @@ use octopus_health::{CircuitBreaker, HealthTracker};
 use octopus_metrics::{ActivityLog, MetricsCollector, RequestOutcome};
 use octopus_plugin_runtime::PluginManager;
 use octopus_protocols::ProtocolHandler;
-use octopus_proxy::HttpProxy;
+use octopus_proxy::{HttpProxy, StreamOutcome, StreamingBody};
 use octopus_router::{
     gateway_scoped_upstream, BackendStrategy, Convention, ConventionTarget, PathRewrite, Route,
     Router, VirtualGatewayIndex,
@@ -105,6 +105,20 @@ pub enum ListenerRole {
     Private,
 }
 
+/// Default for [`RequestHandler::set_body_streaming`]'s buffer size: 1 MiB.
+pub const DEFAULT_REQUEST_BUFFER_SIZE: usize = 1024 * 1024;
+
+/// Paths served by the FARP handler, which reads request bodies in memory.
+fn is_farp_path(path: &str) -> bool {
+    path.starts_with("/_farp/v1")
+        || path.starts_with("/__/farp")
+        || path.starts_with("/__farp")
+        || path.starts_with("/farp")
+        || path == "/swagger"
+        || path == "/docs"
+        || path == "/redoc"
+}
+
 /// Body of the 404 the private listener returns for anything it does not serve.
 const PRIVATE_NOT_FOUND_MESSAGE: &str =
     "the admin listener serves only admin, FARP, metrics and probe endpoints";
@@ -138,9 +152,15 @@ pub struct RequestHandler {
     /// Whether to reject requests where `Host`/`:authority` disagrees with the
     /// negotiated TLS SNI (anti host-spoofing). Default `true`.
     enforce_sni_check: bool,
-    /// Gateway-wide request limits, enforced before the body is buffered
-    /// (`None` = disabled).
+    /// Gateway-wide request limits, enforced before the body is read and as it
+    /// is buffered or streamed (`None` = disabled).
     request_limits: Option<Arc<octopus_middleware::RequestLimits>>,
+    /// Stream request bodies too large to buffer to the upstream instead of
+    /// reading them into memory (`gateway.stream_request_bodies`).
+    stream_request_bodies: bool,
+    /// Largest body of known length that is still buffered, and so can be
+    /// retried (`gateway.request_buffer_size`).
+    request_buffer_size: usize,
     /// Bounded cache of `host` → resolved convention target (skips re-derivation).
     resolve_cache: moka::sync::Cache<String, ConventionTarget>,
     /// Keeps EndpointSlice-backed convention upstreams' pod instances live
@@ -220,6 +240,8 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            stream_request_bodies: true,
+            request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -275,6 +297,8 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            stream_request_bodies: true,
+            request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -334,6 +358,8 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            stream_request_bodies: true,
+            request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -372,6 +398,8 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            stream_request_bodies: true,
+            request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -469,6 +497,15 @@ impl RequestHandler {
     /// Enable/disable the `Host == TLS SNI` anti-spoof check (default enabled).
     pub fn set_enforce_sni_check(&mut self, enforce: bool) {
         self.enforce_sni_check = enforce;
+    }
+
+    /// Configure request body streaming: whether bodies may be streamed at
+    /// all, and the largest body of known length that is buffered instead
+    /// (and so retried). See `gateway.stream_request_bodies` and
+    /// `gateway.request_buffer_size`.
+    pub fn set_body_streaming(&mut self, enabled: bool, buffer_size: usize) {
+        self.stream_request_bodies = enabled;
+        self.request_buffer_size = buffer_size;
     }
 
     /// Set the gateway-wide request limits (`None` disables enforcement).
@@ -907,57 +944,57 @@ impl RequestHandler {
             }
         }
 
-        // Enforce request limits BEFORE buffering. The middleware chain runs on
-        // an already-collected Full<Bytes> body, so a limit checked there would
-        // report on memory that has already been allocated.
+        // Enforce the header-derived limits (URI, headers, Content-Length)
+        // before reading any of the body, so an oversize declared body is
+        // answered 413 without forwarding or buffering a byte of it.
         let (parts, body) = req.into_parts();
-        let body_bytes = if let Some(limits) = self.request_limits.clone() {
+        if let Some(limits) = self.request_limits.as_deref() {
             if let Err(violation) = limits.check_parts(&parts.uri, &parts.headers) {
                 warn!(%violation, "Rejecting request that exceeds gateway limits");
                 return Ok(limits.violation_response(&violation).map(Either::Left));
             }
-
-            // Content-Length is absent on chunked, HTTP/2 and HTTP/3 requests,
-            // so the check above cannot bound the body on its own. Accumulate
-            // frame by frame and stop the moment the cap is passed, so an
-            // oversize body is never fully held and its stream is not drained.
-            let max = limits.max_body_size();
-            let mut buf = bytes::BytesMut::new();
-            let mut oversize = None;
-            let mut body = std::pin::pin!(body);
-
-            while let Some(frame) = body.frame().await {
-                let frame = frame.map_err(|e| {
-                    Error::InvalidRequest(format!("Failed to read request body: {e}"))
-                })?;
-
-                if let Some(data) = frame.data_ref() {
-                    let total = buf.len().saturating_add(data.len());
-                    if total > max {
-                        oversize = Some(total);
-                        break;
-                    }
-                }
-
-                if let Ok(data) = frame.into_data() {
-                    buf.extend_from_slice(&data);
+            // A body whose length the transport knows without a
+            // Content-Length header (HTTP/3 arrives collected) is checked too.
+            if let Some(len) = http_body::Body::size_hint(&body).exact() {
+                let max = limits.max_body_size();
+                if len > max as u64 {
+                    let violation = octopus_middleware::LimitViolation::BodyTooLarge {
+                        len: usize::try_from(len).unwrap_or(usize::MAX),
+                        max,
+                    };
+                    warn!(%violation, "Rejecting oversize request body");
+                    return Ok(limits.violation_response(&violation).map(Either::Left));
                 }
             }
+        }
 
-            if let Some(len) = oversize {
-                let violation = octopus_middleware::LimitViolation::BodyTooLarge { len, max };
-                warn!(%violation, "Rejecting oversize request body");
-                return Ok(limits.violation_response(&violation).map(Either::Left));
-            }
-
-            buf.freeze()
+        // Stream the body to the upstream, or read it into memory. A streamed
+        // request runs through the middleware chain with an empty placeholder
+        // body; `handle_proxy_request` forwards the real one, once.
+        let stream = self.should_stream_body(&parts, &body, &path);
+        let mut req = Request::from_parts(parts, Full::new(Bytes::new()));
+        let streamed = if stream {
+            let limit = self
+                .request_limits
+                .as_deref()
+                .map(|l| l.max_body_size() as u64);
+            debug!(
+                path = %path,
+                size_hint = ?http_body::Body::size_hint(&body).exact(),
+                max_body_size = ?limit,
+                "Streaming request body to the upstream"
+            );
+            Some(StreamingBody::new(
+                octopus_proxy::body::box_body(body),
+                limit,
+            ))
         } else {
-            body.collect()
-                .await
-                .map_err(|e| Error::InvalidRequest(format!("Failed to read request body: {e}")))?
-                .to_bytes()
+            match self.buffer_body(body).await? {
+                Ok(bytes) => *req.body_mut() = Full::new(bytes),
+                Err(too_large) => return Ok(too_large),
+            }
+            None
         };
-        let mut req = Request::from_parts(parts, Full::new(body_bytes));
 
         // FARP registration and the docs it serves are internal endpoints.
         if self.serves_internal() {
@@ -1169,11 +1206,30 @@ impl RequestHandler {
             );
 
             // Create final handler closure
-            // Middleware chain operates on Full<Bytes> bodies (octopus_core::middleware::Body)
+            // Middleware chain operates on Full<Bytes> bodies (octopus_core::middleware::Body).
+            // A streamed body bypasses the chain: the closure hands it to the
+            // proxy the first time the chain reaches the end. A middleware that
+            // calls `next` again gets an error rather than an empty body.
             let handler = self.clone();
+            let was_streamed = streamed.is_some();
+            let slot = Arc::new(std::sync::Mutex::new(streamed));
             let final_handler = Box::new(move |req: Request<octopus_core::middleware::Body>| {
                 let handler = handler.clone();
-                Box::pin(async move { handler.handle_proxy_request(req).await })
+                let body = slot
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take();
+                Box::pin(async move {
+                    if was_streamed && body.is_none() {
+                        return Err(Error::Internal(
+                            "the request body was streamed to the upstream once and cannot \
+                             be replayed; a middleware that calls next more than once must \
+                             return true from needs_request_body"
+                                .to_string(),
+                        ));
+                    }
+                    handler.handle_proxy_request(req, body).await
+                })
                     as std::pin::Pin<
                         Box<
                             dyn std::future::Future<
@@ -1192,9 +1248,97 @@ impl RequestHandler {
         }
 
         // No middleware, handle directly
-        self.handle_proxy_request(req)
+        self.handle_proxy_request(req, streamed)
             .await
             .map(|r| r.map(Either::Left))
+    }
+
+    /// Decide whether a request's body is streamed to the upstream rather than
+    /// read into memory.
+    ///
+    /// A body is buffered when it is empty, when its length is known and at
+    /// most `request_buffer_size` (so it can be retried), when streaming is
+    /// off, when the request goes to an internal endpoint (FARP) or a protocol
+    /// handler, when its route sets `buffer_request_body`, or when any
+    /// middleware in the chain needs the body. Everything else streams.
+    fn should_stream_body<B>(&self, parts: &http::request::Parts, body: &B, path: &str) -> bool
+    where
+        B: http_body::Body,
+    {
+        if !self.stream_request_bodies || !self.serves_proxy() || body.is_end_stream() {
+            return false;
+        }
+        if let Some(len) = body.size_hint().exact() {
+            if len == 0 || len <= self.request_buffer_size as u64 {
+                return false;
+            }
+        }
+        if self.serves_internal() && self.farp_handler.is_some() && is_farp_path(path) {
+            return false;
+        }
+
+        let probe = Request::from_parts(parts.clone(), Full::<Bytes>::default());
+        if self.protocol_handlers.iter().any(|h| h.can_handle(&probe)) {
+            return false;
+        }
+        let host = Self::request_host(&probe);
+        if self
+            .router
+            .find_route(&host, &parts.method, path)
+            .is_ok_and(|route| route.buffer_request_body)
+        {
+            return false;
+        }
+        !self
+            .middleware_chain
+            .iter()
+            .any(|mw| mw.needs_request_body(parts))
+    }
+
+    /// Read a request body into memory, enforcing `max_body_size` frame by
+    /// frame. An oversize body yields the `413` response (as `Err`), and is
+    /// not read past the limit.
+    async fn buffer_body<B>(&self, body: B) -> Result<std::result::Result<Bytes, Response<Body>>>
+    where
+        B: http_body::Body<Data = Bytes>,
+        B::Error: std::fmt::Display,
+    {
+        let Some(limits) = self.request_limits.as_deref() else {
+            return Ok(Ok(body
+                .collect()
+                .await
+                .map_err(|e| Error::InvalidRequest(format!("Failed to read request body: {e}")))?
+                .to_bytes()));
+        };
+
+        // Content-Length is absent on chunked, HTTP/2 and HTTP/3 requests,
+        // so the header check cannot bound the body on its own. Accumulate
+        // frame by frame and stop the moment the cap is passed, so an
+        // oversize body is never fully held and its stream is not drained.
+        let max = limits.max_body_size();
+        let mut buf = bytes::BytesMut::new();
+        let mut body = std::pin::pin!(body);
+
+        while let Some(frame) = body.frame().await {
+            let frame = frame
+                .map_err(|e| Error::InvalidRequest(format!("Failed to read request body: {e}")))?;
+
+            if let Some(data) = frame.data_ref() {
+                let total = buf.len().saturating_add(data.len());
+                if total > max {
+                    let violation =
+                        octopus_middleware::LimitViolation::BodyTooLarge { len: total, max };
+                    warn!(%violation, "Rejecting oversize request body");
+                    return Ok(Err(limits.violation_response(&violation).map(Either::Left)));
+                }
+            }
+
+            if let Ok(data) = frame.into_data() {
+                buf.extend_from_slice(&data);
+            }
+        }
+
+        Ok(Ok(buf.freeze()))
     }
 
     /// Handle WebSocket upgrade requests.
@@ -1695,11 +1839,15 @@ impl RequestHandler {
 
     /// Handle the actual proxying logic (called after middleware)
     ///
-    /// Uses `Full<Bytes>` explicitly because this is always a buffered path —
-    /// streaming (SSE) is handled separately before reaching here.
+    /// `streamed` carries the client's body when it is being streamed; `req`
+    /// then has an empty placeholder body and the request is sent once, with
+    /// no retry. Otherwise `req` holds the buffered body and the proxy may
+    /// retry it. Either way the upstream attempt is bounded by the route's
+    /// `timeout`, falling back to `gateway.request_timeout`.
     async fn handle_proxy_request(
         &self,
         mut req: Request<Full<Bytes>>,
+        streamed: Option<StreamingBody>,
     ) -> Result<Response<Full<Bytes>>> {
         let start_time = Instant::now();
         let method = req.method().clone();
@@ -1802,8 +1950,31 @@ impl RequestHandler {
             }
         }
 
-        // Proxy the request with retry support
-        let result = self.proxy.proxy_with_retry(req, &instance).await;
+        // Proxy the request: a buffered body with retry support, a streamed
+        // one in a single attempt.
+        let (result, progress) = match streamed {
+            Some(body) => {
+                if http_body::Body::size_hint(req.body()).exact() != Some(0) {
+                    warn!(
+                        path = %path,
+                        "A middleware set a body on a streamed request; forwarding the client's body"
+                    );
+                }
+                let progress = body.progress();
+                let (parts, _) = req.into_parts();
+                let result = self
+                    .proxy
+                    .proxy_streaming(Request::from_parts(parts, body), &instance, route.timeout)
+                    .await;
+                (result, Some(progress))
+            }
+            None => (
+                self.proxy
+                    .proxy_with_retry_timeout(req, &instance, route.timeout)
+                    .await,
+                None,
+            ),
+        };
         let latency = start_time.elapsed();
 
         // Decrement active connections
@@ -1849,16 +2020,47 @@ impl RequestHandler {
                 Ok(response)
             }
             Err(e) => {
+                // A streamed body can fail on the client's side: it grew past
+                // max_body_size (413), or the client broke it off (400).
+                let client_failure = progress.as_ref().and_then(|p| match p.outcome() {
+                    StreamOutcome::LimitExceeded => {
+                        Some((StatusCode::PAYLOAD_TOO_LARGE, p.bytes()))
+                    }
+                    StreamOutcome::ClientError => Some((StatusCode::BAD_REQUEST, p.bytes())),
+                    _ => None,
+                });
+
                 // Record failed request
                 self.metrics_collector
                     .record_request(&path, latency, RequestOutcome::Error);
                 self.activity_log.record(
                     method.clone(),
                     path.clone(),
-                    StatusCode::BAD_GATEWAY,
+                    client_failure.map_or(StatusCode::BAD_GATEWAY, |(status, _)| status),
                     latency,
                     route.upstream_name.clone(),
                 );
+
+                if let Some((status, received)) = client_failure {
+                    warn!(
+                        method = %method,
+                        path = %path,
+                        status = status.as_u16(),
+                        bytes_forwarded = received,
+                        error = %e,
+                        "Streamed request body aborted"
+                    );
+                    if status == StatusCode::PAYLOAD_TOO_LARGE {
+                        if let Some(limits) = self.request_limits.as_deref() {
+                            let violation = octopus_middleware::LimitViolation::BodyTooLarge {
+                                len: usize::try_from(received).unwrap_or(usize::MAX),
+                                max: limits.max_body_size(),
+                            };
+                            return Ok(limits.violation_response(&violation));
+                        }
+                    }
+                    return self.error_response(status, "Failed to read request body");
+                }
 
                 error!(
                     method = %method,
@@ -3160,5 +3362,242 @@ mod tests {
                 .is_some(),
             "synthetic origin upstream registered"
         );
+    }
+
+    // ── Request body streaming ─────────────────────────────────────────────
+
+    /// Records the body size each request reached it with.
+    #[derive(Debug)]
+    struct BodySpy {
+        needs_body: bool,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl Middleware for BodySpy {
+        fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+            self.needs_body
+        }
+
+        async fn call(
+            &self,
+            req: Request<octopus_core::middleware::Body>,
+            next: octopus_core::middleware::Next,
+        ) -> Result<Response<octopus_core::middleware::Body>> {
+            let len = http_body::Body::size_hint(req.body()).exact().unwrap_or(0);
+            self.seen.lock().unwrap().push(len as usize);
+            next.run(req).await
+        }
+    }
+
+    /// A handler with one `POST /upload` route to `upstream` and `chain`.
+    fn upload_handler(
+        upstream: std::net::SocketAddr,
+        chain: Vec<Arc<dyn Middleware>>,
+        buffer_route: bool,
+    ) -> RequestHandler {
+        let router = Arc::new(Router::new());
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            upstream.ip().to_string(),
+            upstream.port(),
+        ));
+        router.register_upstream(cluster);
+        router
+            .add_route(
+                octopus_router::RouteBuilder::new()
+                    .method(http::Method::POST)
+                    .path("/upload")
+                    .upstream_name("up")
+                    .buffer_request_body(buffer_route)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let client = HttpClient::with_timeout(Duration::from_secs(30));
+        let proxy = Arc::new(HttpProxy::new(client, ProxyConfig::default()));
+        let mut handler = RequestHandler::with_middleware(
+            router,
+            proxy,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::from(chain),
+        );
+        handler.set_body_streaming(true, 1024);
+        handler
+    }
+
+    fn upload(len: usize) -> Request<Full<Bytes>> {
+        Request::builder()
+            .method(http::Method::POST)
+            .uri("http://gateway.test/upload")
+            .body(Full::new(Bytes::from(vec![b'u'; len])))
+            .unwrap()
+    }
+
+    async fn upload_upstream() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(wiremock::ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+        server
+    }
+
+    async fn received_body_lens(server: &wiremock::MockServer) -> Vec<usize> {
+        server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| r.body.len())
+            .collect()
+    }
+
+    /// A middleware that never reads the body lets a large one stream: it
+    /// sees the empty placeholder, and the upstream still gets every byte.
+    #[tokio::test]
+    async fn streamed_body_bypasses_middleware_that_does_not_need_it() {
+        let upstream = upload_upstream().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy: Arc<dyn Middleware> = Arc::new(BodySpy {
+            needs_body: false,
+            seen: Arc::clone(&seen),
+        });
+        let handler = upload_handler(*upstream.address(), vec![spy], false);
+
+        let resp = handler.handle(upload(64 * 1024)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![0],
+            "middleware saw the placeholder"
+        );
+        assert_eq!(received_body_lens(&upstream).await, vec![64 * 1024]);
+    }
+
+    /// A middleware that needs the body gets it buffered, however large.
+    #[tokio::test]
+    async fn middleware_that_needs_the_body_gets_it_buffered() {
+        let upstream = upload_upstream().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let spy: Arc<dyn Middleware> = Arc::new(BodySpy {
+            needs_body: true,
+            seen: Arc::clone(&seen),
+        });
+        let handler = upload_handler(*upstream.address(), vec![spy], false);
+
+        let resp = handler.handle(upload(64 * 1024)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), vec![64 * 1024]);
+        assert_eq!(received_body_lens(&upstream).await, vec![64 * 1024]);
+    }
+
+    /// Middleware written before streaming (no `needs_request_body`) keeps
+    /// seeing the body: the trait default is to buffer.
+    #[tokio::test]
+    async fn middleware_default_is_to_buffer() {
+        #[derive(Debug)]
+        struct Legacy(Arc<std::sync::Mutex<Vec<usize>>>);
+
+        #[async_trait::async_trait]
+        impl Middleware for Legacy {
+            async fn call(
+                &self,
+                req: Request<octopus_core::middleware::Body>,
+                next: octopus_core::middleware::Next,
+            ) -> Result<Response<octopus_core::middleware::Body>> {
+                let len = http_body::Body::size_hint(req.body()).exact().unwrap_or(0);
+                self.0.lock().unwrap().push(len as usize);
+                next.run(req).await
+            }
+        }
+
+        let upstream = upload_upstream().await;
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let legacy: Arc<dyn Middleware> = Arc::new(Legacy(Arc::clone(&seen)));
+        let handler = upload_handler(*upstream.address(), vec![legacy], false);
+
+        let resp = handler.handle(upload(8 * 1024)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), vec![8 * 1024]);
+    }
+
+    /// A middleware that calls `next` twice on a streamed request gets an
+    /// error the second time instead of silently sending an empty body.
+    #[tokio::test]
+    async fn streamed_body_cannot_be_replayed_by_middleware() {
+        #[derive(Debug)]
+        struct Twice;
+
+        #[async_trait::async_trait]
+        impl Middleware for Twice {
+            fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+                false // wrong on purpose: it does replay
+            }
+
+            async fn call(
+                &self,
+                req: Request<octopus_core::middleware::Body>,
+                next: octopus_core::middleware::Next,
+            ) -> Result<Response<octopus_core::middleware::Body>> {
+                let first = next.clone().run(req.clone()).await?;
+                assert_eq!(first.status(), StatusCode::OK);
+                next.run(req).await
+            }
+        }
+
+        let upstream = upload_upstream().await;
+        let handler = upload_handler(*upstream.address(), vec![Arc::new(Twice)], false);
+        let err = handler.handle(upload(8 * 1024)).await.unwrap_err();
+        assert!(err.to_string().contains("cannot be replayed"), "{err}");
+        assert_eq!(received_body_lens(&upstream).await, vec![8 * 1024]);
+    }
+
+    /// The buffer-or-stream decision.
+    #[tokio::test]
+    async fn should_stream_body_rules() {
+        let upstream = upload_upstream().await;
+        let mut handler = upload_handler(*upstream.address(), Vec::new(), false);
+        let decide = |h: &RequestHandler, req: Request<Full<Bytes>>| {
+            let path = req.uri().path().to_string();
+            let (parts, body) = req.into_parts();
+            h.should_stream_body(&parts, &body, &path)
+        };
+
+        assert!(!decide(&handler, upload(0)), "empty body");
+        assert!(!decide(&handler, upload(1024)), "at the buffer size");
+        assert!(decide(&handler, upload(1025)), "over the buffer size");
+
+        // Unknown length streams.
+        let (parts, _) = upload(0).into_parts();
+        let unknown = http_body_util::StreamBody::new(futures::stream::iter(vec![Ok::<
+            _,
+            std::convert::Infallible,
+        >(
+            http_body::Frame::data(Bytes::from_static(b"x")),
+        )]));
+        assert!(handler.should_stream_body(&parts, &unknown, "/upload"));
+
+        // FARP endpoints read the body in memory.
+        let farp = farp_test_handler();
+        let mut farp_req = upload(4096);
+        *farp_req.uri_mut() = "/_farp/v1/register".parse().unwrap();
+        let mut farp = farp;
+        farp.set_body_streaming(true, 1024);
+        assert!(!decide(&farp, farp_req));
+
+        // Off switch.
+        handler.set_body_streaming(false, 1024);
+        assert!(!decide(&handler, upload(1 << 20)));
+    }
+
+    /// `buffer_request_body` on a route forces buffering (and so retries).
+    #[tokio::test]
+    async fn route_buffer_request_body_forces_buffering() {
+        let upstream = upload_upstream().await;
+        let handler = upload_handler(*upstream.address(), Vec::new(), true);
+        let (parts, body) = upload(64 * 1024).into_parts();
+        assert!(!handler.should_stream_body(&parts, &body, "/upload"));
     }
 }

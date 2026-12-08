@@ -93,9 +93,10 @@ per-route control — the setting applies to the whole listener.
 ## Limitations
 
 - **Request bodies are buffered.** An `h3` body arrives as a stream of QUIC frames with no
-  `http_body::Body` implementation, so it is collected before dispatch. This matches the TCP
-  path, which already buffers every request body, so nothing is lost relative to HTTP/2.
-  Response bodies **are** streamed frame by frame.
+  `http_body::Body` implementation, so it is collected in full before dispatch, and
+  `max_body_size` is checked only once it has been. The TCP listener (HTTP/1.1 and HTTP/2)
+  streams large bodies instead (see [Request bodies](/docs/configuration/gateway#request-bodies)),
+  so send large uploads over HTTP/1.1 or HTTP/2. Response bodies **are** streamed frame by frame.
 - **No WebSocket over HTTP/3.** That requires Extended CONNECT (RFC 9220), which is not
   implemented. Browsers fall back to TCP for WebSocket, so it degrades rather than breaks.
 - **No WebTransport.**

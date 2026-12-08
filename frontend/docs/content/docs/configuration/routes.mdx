@@ -49,7 +49,8 @@ routes:
 | `require_roles` | array of string | `[]` | Roles required for authorization. |
 | `require_scopes` | array of string | `[]` | Scopes required for authorization. |
 | `authz_rule` | string | none | Custom authorization rule (a Rhai expression). |
-| `timeout` | duration | none | Per-route request timeout, overriding `gateway.request_timeout`. |
+| `timeout` | duration | none | Per-route request timeout, overriding `gateway.request_timeout`. It bounds each upstream attempt, including sending a streamed upload, so set it on upload routes. See [Request bodies](/docs/configuration/gateway#request-bodies). |
+| `buffer_request_body` | boolean | `false` | Always read this route's request bodies into memory (up to `gateway.max_body_size`) instead of streaming large ones, so they can be retried. See [Request bodies](/docs/configuration/gateway#request-bodies). |
 | `rate_limit` | object | none | Per-route rate limit. See [below](#rate-limit). |
 | `cors` | object | none | Per-route CORS override. See [below](#cors). |
 

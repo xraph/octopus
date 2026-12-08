@@ -97,6 +97,10 @@ pub struct Route {
     /// Per-route request timeout override
     pub timeout: Option<Duration>,
 
+    /// Always buffer request bodies on this route (so they can be retried)
+    /// instead of streaming large ones to the upstream.
+    pub buffer_request_body: bool,
+
     /// Per-route rate limit (requests_per_window, window_size)
     pub rate_limit: Option<(u32, Duration)>,
 
@@ -162,6 +166,7 @@ pub struct RouteBuilder {
     require_scopes: Vec<String>,
     authz_rule: Option<String>,
     timeout: Option<Duration>,
+    buffer_request_body: bool,
     rate_limit: Option<(u32, Duration)>,
     cors: Option<RouteCorsOverride>,
     convention: Option<Convention>,
@@ -272,6 +277,12 @@ impl RouteBuilder {
         self
     }
 
+    /// Always buffer this route's request bodies instead of streaming them
+    pub fn buffer_request_body(mut self, buffer: bool) -> Self {
+        self.buffer_request_body = buffer;
+        self
+    }
+
     /// Set per-route rate limit
     pub fn rate_limit(mut self, requests: u32, window: Duration) -> Self {
         self.rate_limit = Some((requests, window));
@@ -345,6 +356,7 @@ impl RouteBuilder {
             require_scopes: self.require_scopes,
             authz_rule: self.authz_rule,
             timeout: self.timeout,
+            buffer_request_body: self.buffer_request_body,
             rate_limit: self.rate_limit,
             cors: self.cors,
             convention: self.convention,

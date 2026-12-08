@@ -15,6 +15,7 @@ use tokio::sync::{Mutex, Semaphore};
 use tokio::time::timeout;
 use tracing::{debug, info, trace, warn};
 
+use crate::body::UpstreamBody;
 use crate::tls::TlsConfig;
 
 /// Cached verify-on TLS config. Building the root store is expensive, so we do
@@ -41,12 +42,12 @@ fn shared_tls_config(verify: bool) -> Result<TlsConfig> {
 
 /// Drive a freshly handshaked HTTP/1.1 connection in the background. Shared by
 /// the plain and TLS paths so both return the same `SendRequest` type.
-async fn spawn_http1_handshake<I>(io: TokioIo<I>) -> Result<http1::SendRequest<Full<Bytes>>>
+async fn spawn_http1_handshake<I>(io: TokioIo<I>) -> Result<http1::SendRequest<UpstreamBody>>
 where
     I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
     let (sender, conn) = http1::Builder::new()
-        .handshake::<_, Full<Bytes>>(io)
+        .handshake::<_, UpstreamBody>(io)
         .await
         .map_err(|e| Error::UpstreamConnection(format!("HTTP handshake failed: {e}")))?;
 
@@ -60,7 +61,7 @@ where
 }
 
 /// Plain (non-TLS) HTTP/1.1 handshake over a raw TCP stream.
-async fn handshake_plain(stream: TcpStream) -> Result<http1::SendRequest<Full<Bytes>>> {
+async fn handshake_plain(stream: TcpStream) -> Result<http1::SendRequest<UpstreamBody>> {
     spawn_http1_handshake(TokioIo::new(stream)).await
 }
 
@@ -70,7 +71,7 @@ async fn handshake_tls(
     stream: TcpStream,
     domain: &str,
     verify: bool,
-) -> Result<http1::SendRequest<Full<Bytes>>> {
+) -> Result<http1::SendRequest<UpstreamBody>> {
     let tls_config = shared_tls_config(verify)?;
     let tls_stream = tls_config.connect(stream, domain).await?;
     spawn_http1_handshake(TokioIo::new(tls_stream)).await
@@ -118,7 +119,7 @@ impl Default for PoolConfig {
 /// HTTP/1.1 connection wrapper
 #[derive(Debug)]
 pub struct PooledConnection {
-    sender: http1::SendRequest<Full<Bytes>>,
+    sender: http1::SendRequest<UpstreamBody>,
     created_at: Instant,
     last_used: Instant,
     total_uses: u32,
@@ -127,7 +128,7 @@ pub struct PooledConnection {
 
 impl PooledConnection {
     /// Create a new pooled connection
-    pub fn new(sender: http1::SendRequest<Full<Bytes>>, upstream_key: UpstreamKey) -> Self {
+    pub fn new(sender: http1::SendRequest<UpstreamBody>, upstream_key: UpstreamKey) -> Self {
         let now = Instant::now();
         Self {
             sender,
@@ -166,7 +167,7 @@ impl PooledConnection {
     }
 
     /// Get the sender
-    pub fn sender(&mut self) -> &mut http1::SendRequest<Full<Bytes>> {
+    pub fn sender(&mut self) -> &mut http1::SendRequest<UpstreamBody> {
         &mut self.sender
     }
 

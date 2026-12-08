@@ -239,6 +239,12 @@ impl fmt::Debug for ScriptMiddleware {
 
 #[async_trait]
 impl Middleware for ScriptMiddleware {
+    /// Scripts see method, URI and headers; the script context never carries
+    /// the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, mut req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Execute on request if enabled
         if self.config.on_request {

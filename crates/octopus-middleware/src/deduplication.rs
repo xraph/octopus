@@ -146,6 +146,11 @@ impl fmt::Debug for Deduplication {
 
 #[async_trait]
 impl Middleware for Deduplication {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Only apply deduplication to configured methods
         if !self.is_dedup_method(req.method().as_str()) {

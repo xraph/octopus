@@ -223,6 +223,11 @@ impl fmt::Debug for Compression {
 
 #[async_trait]
 impl Middleware for Compression {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Get Accept-Encoding from request
         let accept_encoding = req.headers().get(header::ACCEPT_ENCODING).cloned();

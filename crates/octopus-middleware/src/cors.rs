@@ -252,6 +252,11 @@ impl fmt::Debug for Cors {
 
 #[async_trait]
 impl Middleware for Cors {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Resolve effective CORS config (per-route override or global)
         let effective = self.effective_config(&req);
