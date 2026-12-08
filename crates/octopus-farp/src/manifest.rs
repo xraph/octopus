@@ -48,7 +48,7 @@ pub struct SchemaManifest {
     /// Pre-computed route table from the service (v1.1.0)
     /// When populated, the gateway can use these directly instead of parsing schemas
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub route_table: Vec<RouteTableEntry>,
+    pub route_table: Vec<farp::types::RouteDescriptor>,
 
     /// SHA256 checksum of the route table for atomic route swaps (v1.1.0)
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -137,12 +137,6 @@ impl SchemaManifest {
 
     /// Set route table (v1.1.0) and compute `routes_checksum`
     pub fn set_route_table(&mut self, routes: Vec<farp::types::RouteDescriptor>) {
-        self.set_route_entries(routes.into_iter().map(RouteTableEntry::from).collect());
-    }
-
-    /// Set route table entries, with any per-route fields the farp crate
-    /// doesn't model yet, and compute `routes_checksum`
-    pub fn set_route_entries(&mut self, routes: Vec<RouteTableEntry>) {
         self.route_table = routes;
         self.update_routes_checksum();
     }
@@ -326,42 +320,6 @@ impl SchemaManifest {
 
         let calculated = self.calculate_checksum()?;
         Ok(self.checksum == calculated)
-    }
-}
-
-/// One route of a manifest's `route_table`: the farp crate's
-/// [`farp::types::RouteDescriptor`] plus the per-route fields that crate
-/// doesn't carry yet.
-///
-/// `max_body_size` (bytes) is part of the FARP route descriptor, but the farp
-/// crate release Octopus builds against predates it, so it is read here. Once
-/// the crate has the field, this wrapper can go.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RouteTableEntry {
-    /// The descriptor as the farp crate models it.
-    #[serde(flatten)]
-    pub descriptor: farp::types::RouteDescriptor,
-
-    /// Largest request body the route accepts, in bytes. Absent or 0 keeps
-    /// the gateway-wide `max_body_size`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub max_body_size: Option<u64>,
-}
-
-impl From<farp::types::RouteDescriptor> for RouteTableEntry {
-    fn from(descriptor: farp::types::RouteDescriptor) -> Self {
-        Self {
-            descriptor,
-            max_body_size: None,
-        }
-    }
-}
-
-impl std::ops::Deref for RouteTableEntry {
-    type Target = farp::types::RouteDescriptor;
-
-    fn deref(&self) -> &Self::Target {
-        &self.descriptor
     }
 }
 

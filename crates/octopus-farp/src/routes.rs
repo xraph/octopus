@@ -7,7 +7,7 @@
 //! same host and path, so they keep winning across re-registrations.
 
 use crate::binding::{expand_gateway_binding, GatewayBinding};
-use crate::manifest::RouteTableEntry;
+use farp::types::RouteDescriptor;
 use http::Method;
 use octopus_router::{RouteBuilder, RouteCorsOverride, RouteOrigin, Router};
 use std::time::Duration;
@@ -50,11 +50,11 @@ pub(crate) fn service_route_builder(service: &str, path: &str, method: Method) -
         .priority(100)
 }
 
-/// Carry a route-table entry's per-route settings onto `builder`:
+/// Carry a route descriptor's per-route settings onto `builder`:
 ///
 /// - `timeout` (a Go duration string such as `30m0s`) replaces the gateway's
 ///   `request_timeout` for the route.
-/// - `max_body_size` (bytes, 0 = unset) replaces the gateway's
+/// - `max_body_size` (bytes, 0 or negative = unset) replaces the gateway's
 ///   `max_body_size` for the route.
 /// - `rate_limit.requests_per_second` becomes a per-route limit of that many
 ///   requests per second.
@@ -67,7 +67,7 @@ pub(crate) fn service_route_builder(service: &str, path: &str, method: Method) -
 pub(crate) fn with_route_settings(
     mut builder: RouteBuilder,
     service: &str,
-    entry: &RouteTableEntry,
+    entry: &RouteDescriptor,
 ) -> RouteBuilder {
     if let Some(raw) = entry.timeout.as_deref().filter(|t| !t.trim().is_empty()) {
         match parse_go_duration(raw) {
@@ -82,8 +82,9 @@ pub(crate) fn with_route_settings(
         }
     }
 
-    if let Some(bytes) = entry.max_body_size.filter(|b| *b > 0) {
-        builder = builder.max_body_size(Some(usize::try_from(bytes).unwrap_or(usize::MAX)));
+    if entry.max_body_size > 0 {
+        let bytes = usize::try_from(entry.max_body_size).unwrap_or(usize::MAX);
+        builder = builder.max_body_size(Some(bytes));
     }
 
     if let Some(rps) = entry
@@ -239,7 +240,7 @@ mod tests {
         }
     }
 
-    fn entry(json: serde_json::Value) -> RouteTableEntry {
+    fn entry(json: serde_json::Value) -> RouteDescriptor {
         serde_json::from_value(json).unwrap()
     }
 

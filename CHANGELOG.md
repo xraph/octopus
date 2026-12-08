@@ -33,13 +33,13 @@ Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-re
 - `ServerBuilder::config_reload_interval` sets how often `config_paths` are polled.
 - `Router::remove_routes_by_origin`.
 - A push registration whose schemas can't be fetched yet is retried by the gateway itself, from 250ms backing off to 15s, for up to 10 minutes, as well as on each heartbeat. Clients that push once and never heartbeat, as forge does, get their routes as soon as the service answers.
-- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. Octopus reads `max_body_size` from the raw manifest because the farp crate it builds against doesn't model it yet. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
+- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
 - `Route::max_body_size` and `RouteBuilder::max_body_size` hold a per-route body limit.
 
 ### Changed
 
 - The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
-- Library API: `SchemaManifest::route_table` holds `RouteTableEntry` values (the farp `RouteDescriptor`, flattened, plus `max_body_size`). `set_route_table` still takes descriptors, and `set_route_entries` takes entries.
+- The `farp` crate is now 1.3.2, whose `RouteDescriptor` carries `max_body_size`.
 - The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
 - Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
 - Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
