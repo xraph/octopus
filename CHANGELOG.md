@@ -11,6 +11,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
 - `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
 - `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
+- `gateway.max_connections_per_upstream` (default 128): the most HTTP/1.1 connections open to one upstream instance at a time, in use or pooled.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
 
 ### Changed
@@ -21,6 +22,12 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
 - A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+- The upstream connection limit is enforced. It existed (128 per upstream instance) but was never applied, so the gateway opened as many connections as it had concurrent requests. A request that finds all of an instance's connections busy now waits for one, bounded by its timeout; raise `gateway.max_connections_per_upstream` if a single instance takes more concurrent requests than that.
+
+### Fixed
+
+- HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
+- The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
 
 ## [0.6.0] - 2026-12-07
 

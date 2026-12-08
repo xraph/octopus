@@ -14,6 +14,7 @@ gateway:
   max_body_size: 5368709120
   stream_request_bodies: true
   request_buffer_size: 1048576
+  max_connections_per_upstream: 128
 admin:
   listen: "0.0.0.0:9090"
   require_auth: true

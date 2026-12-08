@@ -173,6 +173,12 @@ pub struct GatewayConfig {
     #[serde(default = "default_request_buffer_size")]
     pub request_buffer_size: usize,
 
+    /// Most HTTP/1.1 connections open to one upstream instance at a time,
+    /// counting those in use and those kept for reuse. A request that finds
+    /// them all busy waits for one (bounded by its timeout). Default: 128.
+    #[serde(default = "default_max_connections_per_upstream")]
+    pub max_connections_per_upstream: usize,
+
     /// Gateway-wide request limits (body, headers, URI)
     #[serde(default)]
     pub request_limits: RequestLimitsConfig,
@@ -1150,6 +1156,10 @@ fn default_max_body_size() -> usize {
 
 fn default_request_buffer_size() -> usize {
     1024 * 1024 // 1 MiB
+}
+
+fn default_max_connections_per_upstream() -> usize {
+    128
 }
 
 fn default_lb_policy() -> String {
