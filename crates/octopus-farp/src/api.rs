@@ -2290,7 +2290,7 @@ mod tests {
             FarpApiHandler::new(Arc::new(SchemaRegistry::new())).with_router(Arc::clone(&router));
         let mut manifest = billing_manifest();
         manifest.version = "1.3.1".to_string();
-        manifest.set_route_entries(
+        manifest.set_route_table(
             serde_json::from_value(serde_json::json!([
                 {"path": "/invoices", "methods": ["GET"], "protocol": "rest"},
                 {"path": "/uploads", "methods": ["POST"], "protocol": "rest",

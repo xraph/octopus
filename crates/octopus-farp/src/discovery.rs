@@ -545,10 +545,7 @@ impl DiscoveryWatcher {
                     .iter()
                     .flat_map(|entry| {
                         route_gen
-                            .generate_from_route_table(
-                                std::slice::from_ref(&entry.descriptor),
-                                service_name,
-                            )
+                            .generate_from_route_table(std::slice::from_ref(entry), service_name)
                             .into_iter()
                             .filter_map(move |gen_route| {
                                 let method = crate::routes::http_method(&gen_route.method)?;

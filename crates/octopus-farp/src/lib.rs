@@ -83,8 +83,7 @@ pub use discovery::DiscoveryWatcher;
 pub use federation::{FederatedSchema, SchemaFederation};
 pub use fetcher::{RegistryBackend, SchemaFetcher};
 pub use manifest::{
-    calculate_schema_checksum, diff_manifests, ManifestDiff, RouteTableEntry, SchemaChangeDiff,
-    SchemaManifest,
+    calculate_schema_checksum, diff_manifests, ManifestDiff, SchemaChangeDiff, SchemaManifest,
 };
 pub use registry::{SchemaRegistry, ServiceRegistration};
 pub use route_generator::{GeneratedRoute, RouteGenerator, RouteMetadata};
