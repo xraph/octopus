@@ -163,18 +163,28 @@ async fn test_weighted_round_robin() {
 
     let mut selections = HashMap::new();
 
-    // Make many selections
-    for _ in 0..50 {
+    // Selection is random in proportion to weight (1:3:1), so check each
+    // upstream's share over enough picks that chance can't fail the test:
+    // with 5000 picks the bands below are 7 or more standard deviations wide.
+    const PICKS: u32 = 5000;
+    for _ in 0..PICKS {
         let selected = router.select(&upstreams, None).unwrap();
-        *selections.entry(selected.id.clone()).or_insert(0) += 1;
+        *selections.entry(selected.id.clone()).or_insert(0u32) += 1;
     }
 
-    // up2 should get roughly 3x more selections than up1/up3
-    let up2_count = selections.get("up2").unwrap_or(&0);
+    let share = |id: &str| f64::from(*selections.get(id).unwrap_or(&0)) / f64::from(PICKS);
     assert!(
-        *up2_count > 20,
-        "Weighted upstream should get more selections, got {up2_count}"
+        (0.55..=0.65).contains(&share("up2")),
+        "up2 (weight 3 of 5) should get ~60% of selections, got {:.1}%",
+        share("up2") * 100.0
     );
+    for id in ["up1", "up3"] {
+        assert!(
+            (0.15..=0.25).contains(&share(id)),
+            "{id} (weight 1 of 5) should get ~20% of selections, got {:.1}%",
+            share(id) * 100.0
+        );
+    }
 }
 
 #[tokio::test]

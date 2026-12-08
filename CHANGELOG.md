@@ -15,6 +15,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `Middleware::needs_response_body`. Asked once the upstream's response head arrives; if no middleware returns `true`, the response runs back through the chain with an empty placeholder body and the upstream's body is attached after it. The default is `true`. Built-in middleware opts out unless it uses the body: compression for a response it will compress, caching for one it will store, deduplication for a request with an idempotency key, and body transforms with response rules for a JSON response.
 - `HttpProxy::proxy_with_retry_unbuffered` and `HttpProxy::proxy_streaming_unbuffered` return the upstream response with its body unread.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
+- `gateway.max_connections_per_upstream` (default 128): the most HTTP/1.1 connections open to one upstream instance at a time, in use or pooled.
 
 ### Changed
 
@@ -27,6 +28,12 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
 - Upstream response bodies stream to the client unless a middleware needs them. In the default chain that is compression: a successful, compressible (`text/*`, JSON, XML, JavaScript, or no `Content-Type`), not yet encoded response to a client that accepts a configured encoding is still buffered and compressed. Large binary downloads stream.
 - On a streamed response, an upstream failure after the response head has been sent cuts the client's response off instead of answering `502`. Latency in metrics and the activity log is measured to the response head, and a retried attempt's response body is dropped unread instead of being read. The circuit breaker records an attempt when its response head arrives, for buffered and streamed responses alike.
+- The upstream connection limit is enforced. It existed (128 per upstream instance) but was never applied, so the gateway opened as many connections as it had concurrent requests. A request that finds all of an instance's connections busy now waits for one, bounded by its timeout; raise `gateway.max_connections_per_upstream` if a single instance takes more concurrent requests than that.
+
+### Fixed
+
+- HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
+- The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
 
 ## [0.6.0] - 2026-12-07
 

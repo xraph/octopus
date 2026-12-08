@@ -33,6 +33,7 @@ impl ConfigBuilder {
             stream_request_bodies: true,
             stream_response_bodies: true,
             request_buffer_size: 1024 * 1024,
+            max_connections_per_upstream: 128,
             request_limits: crate::types::RequestLimitsConfig::default(),
             tls: None,
             compression: crate::types::CompressionConfig::default(),
