@@ -14,6 +14,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `gateway.stream_response_bodies` (default `true`). An upstream response body is forwarded to the client as it arrives unless a middleware in the chain needs it. Set it to `false` to buffer every response as before.
 - `Middleware::needs_response_body`. Asked once the upstream's response head arrives; if no middleware returns `true`, the response runs back through the chain with an empty placeholder body and the upstream's body is attached after it. The default is `true`. Built-in middleware opts out unless it uses the body: compression for a response it will compress, caching for one it will store, deduplication for a request with an idempotency key, and body transforms with response rules for a JSON response.
 - `HttpProxy::proxy_with_retry_unbuffered` and `HttpProxy::proxy_streaming_unbuffered` return the upstream response with its body unread.
+- `octopus_http3::RequestBody`: an HTTP/3 request body as an `http_body::Body`, read from its QUIC stream as it is polled. `H3Handler::handle` is generic over the request body type.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
 - `gateway.max_connections_per_upstream` (default 128): the most HTTP/1.1 connections open to one upstream instance at a time, in use or pooled.
 
@@ -29,11 +30,13 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - Upstream response bodies stream to the client unless a middleware needs them. In the default chain that is compression: a successful, compressible (`text/*`, JSON, XML, JavaScript, or no `Content-Type`), not yet encoded response to a client that accepts a configured encoding is still buffered and compressed. Large binary downloads stream.
 - On a streamed response, an upstream failure after the response head has been sent cuts the client's response off instead of answering `502`. Latency in metrics and the activity log is measured to the response head, and a retried attempt's response body is dropped unread instead of being read. The circuit breaker records an attempt when its response head arrives, for buffered and streamed responses alike.
 - The upstream connection limit is enforced. It existed (128 per upstream instance) but was never applied, so the gateway opened as many connections as it had concurrent requests. A request that finds all of an instance's connections busy now waits for one, bounded by its timeout; raise `gateway.max_connections_per_upstream` if a single instance takes more concurrent requests than that.
+- HTTP/3 request bodies are streamed like HTTP/1.1 and HTTP/2 ones instead of being read into memory whole before the request is handled. `max_body_size` (or a route's own limit) applies as the body arrives, a declared `Content-Length` is checked before anything is read, and a large or unknown-length body is streamed to the upstream. A 512 MiB HTTP/3 upload now grows the heap by about 6 MiB. A body that does not match its `Content-Length` fails the request, and a non-numeric `Content-Length` is answered `400`.
 
 ### Fixed
 
 - HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
 - The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
+- A request that arrived over HTTP/3 was forwarded to the upstream marked as HTTP/3, which hyper's HTTP/1.1 client rejects with a panic in the connection task, so every HTTP/3 request to an HTTP/1.1 upstream failed with `502`. Upstream requests now always go out as HTTP/1.1 (HTTP/1.0 is kept).
 
 ## [0.6.0] - 2026-12-07
 

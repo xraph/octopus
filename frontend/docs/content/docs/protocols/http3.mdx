@@ -90,13 +90,20 @@ provider that supports mixed TCP/UDP listeners.
 so only enable it when every route reachable over the origin is idempotent. There is no
 per-route control — the setting applies to the whole listener.
 
-## Limitations
+## Request bodies
 
-- **Request bodies are buffered.** An `h3` body arrives as a stream of QUIC frames with no
-  `http_body::Body` implementation, so it is collected in full before dispatch, and
-  `max_body_size` is checked only once it has been. The TCP listener (HTTP/1.1 and HTTP/2)
-  streams large bodies instead (see [Request bodies](/docs/configuration/gateway#request-bodies)),
-  so send large uploads over HTTP/1.1 or HTTP/2. Response bodies **are** streamed frame by frame.
+An HTTP/3 request body is read from its QUIC stream as the gateway needs it, exactly like an
+HTTP/1.1 or HTTP/2 body: it is bounded by `max_body_size` (or the route's own limit) and streamed to
+the upstream when it is large or of unknown length (see
+[Request bodies](/docs/configuration/gateway#request-bodies)). A `Content-Length` header is checked
+before anything is read, and a body that turns out longer or shorter than its `Content-Length` is
+malformed (RFC 9114, section 4.1.2) and fails the request. A `Content-Length` that is not a number
+is answered `400`. When the gateway answers without reading the whole body, for example `413`, it
+tells the client to stop sending (`STOP_SENDING` with `H3_NO_ERROR`).
+
+Upstream requests always go out as HTTP/1.1, whatever version the client used.
+
+## Limitations
 - **No WebSocket over HTTP/3.** That requires Extended CONNECT (RFC 9220), which is not
   implemented. Browsers fall back to TCP for WebSocket, so it degrades rather than breaks.
 - **No WebTransport.**
