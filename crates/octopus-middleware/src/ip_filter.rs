@@ -258,6 +258,15 @@ impl Middleware for IpFilter {
         false
     }
 
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         if !self.config.enabled {
             return next.run(req).await;

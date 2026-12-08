@@ -151,6 +151,17 @@ impl Middleware for Deduplication {
         false
     }
 
+    /// Needs the body of every response it stores for replay: a configured
+    /// method carrying the idempotency header.
+    fn needs_response_body(
+        &self,
+        req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        self.is_dedup_method(req.method.as_str())
+            && req.headers.contains_key(&self.config.header_name)
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Only apply deduplication to configured methods
         if !self.is_dedup_method(req.method().as_str()) {
@@ -226,6 +237,38 @@ mod tests {
     use http_body_util::BodyExt;
     use octopus_core::Error;
     use std::sync::Arc;
+
+    fn heads(
+        method: &str,
+        request_headers: &[(&str, &str)],
+        status: u16,
+        response_headers: &[(&str, &str)],
+    ) -> (http::request::Parts, http::response::Parts) {
+        let mut req = http::Request::builder().method(method).uri("/");
+        for (name, value) in request_headers {
+            req = req.header(*name, *value);
+        }
+        let (req, ()) = req.body(()).unwrap().into_parts();
+        let mut resp = http::Response::builder().status(status);
+        for (name, value) in response_headers {
+            resp = resp.header(*name, *value);
+        }
+        let (resp, ()) = resp.body(()).unwrap().into_parts();
+        (req, resp)
+    }
+
+    /// The body is needed only for a response stored for replay.
+    #[test]
+    fn needs_the_response_body_only_to_store_it() {
+        let mw = Deduplication::new();
+        let key = [("idempotency-key", "k1")];
+        let (req, resp) = heads("POST", &key, 200, &[]);
+        assert!(mw.needs_response_body(&req, &resp));
+        let (req, resp) = heads("POST", &[], 200, &[]);
+        assert!(!mw.needs_response_body(&req, &resp));
+        let (req, resp) = heads("GET", &key, 200, &[]);
+        assert!(!mw.needs_response_body(&req, &resp));
+    }
 
     #[derive(Debug)]
     struct CountingHandler {

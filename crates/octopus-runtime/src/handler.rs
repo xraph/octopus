@@ -57,6 +57,82 @@ fn streaming(incoming: Incoming) -> Body {
     Either::Right(incoming)
 }
 
+/// Marks the placeholder response that stands in, while the middleware chain
+/// runs, for a response whose body is being streamed from the upstream. The
+/// number identifies the attempt that parked the body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StreamedResponseBody(u64);
+
+/// Where a streamed upstream response body waits while its placeholder runs
+/// back through the middleware chain: the attempt that parked it, and the body.
+type ResponseSlot = Arc<std::sync::Mutex<Option<(u64, Incoming)>>>;
+
+/// Turn the proxy's response into one the middleware chain can carry. A
+/// buffered body passes as is; a streamed one is parked in `slot` (replacing
+/// any earlier attempt's) and replaced by an empty placeholder tagged with
+/// `attempt`.
+fn park_streamed_body(
+    response: Response<Body>,
+    slot: &ResponseSlot,
+    attempt: u64,
+) -> Response<octopus_core::middleware::Body> {
+    let (mut parts, body) = response.into_parts();
+    match body {
+        Either::Left(full) => Response::from_parts(parts, full),
+        Either::Right(incoming) => {
+            *slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((attempt, incoming));
+            parts.extensions.insert(StreamedResponseBody(attempt));
+            Response::from_parts(parts, Full::new(Bytes::new()))
+        }
+    }
+}
+
+/// Put a parked upstream body back on the response the chain returned.
+///
+/// Only the placeholder of the attempt that parked the body gets it back. A
+/// response a middleware built itself carries no tag, so a parked body is
+/// dropped with the slot (closing that upstream stream). A placeholder whose
+/// body is gone (a middleware returned an earlier attempt's response) cannot
+/// be completed and becomes a `502`.
+fn reattach_streamed_body(
+    response: Response<octopus_core::middleware::Body>,
+    slot: &ResponseSlot,
+) -> Response<Body> {
+    let (mut parts, body) = response.into_parts();
+    let Some(tag) = parts.extensions.remove::<StreamedResponseBody>() else {
+        return Response::from_parts(parts, Either::Left(body));
+    };
+    let parked = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    match parked {
+        Some((attempt, incoming)) if attempt == tag.0 => {
+            if http_body::Body::size_hint(&body).exact() != Some(0) {
+                warn!(
+                    "A middleware set a body on a streamed response; sending the upstream's body"
+                );
+            }
+            Response::from_parts(parts, streaming(incoming))
+        }
+        _ => {
+            error!(
+                status = parts.status.as_u16(),
+                "A middleware returned a streamed response whose body is no longer available"
+            );
+            let mut resp = Response::new(buffered(Bytes::from_static(b"Upstream error")));
+            *resp.status_mut() = StatusCode::BAD_GATEWAY;
+            resp.headers_mut().insert(
+                http::header::CONTENT_TYPE,
+                http::HeaderValue::from_static("text/plain"),
+            );
+            resp
+        }
+    }
+}
+
 /// Process-wide Rhai engine for convention host-resolution scripts. Shared so
 /// the AST cache persists across requests (scripts compile once).
 fn host_script_engine() -> &'static octopus_scripting::RhaiEngine {
@@ -166,6 +242,9 @@ pub struct RequestHandler {
     /// Largest body of known length that is still buffered, and so can be
     /// retried (`gateway.request_buffer_size`).
     request_buffer_size: usize,
+    /// Stream upstream response bodies to the client unless a middleware
+    /// needs them (`gateway.stream_response_bodies`).
+    stream_response_bodies: bool,
     /// Bounded cache of `host` → resolved convention target (skips re-derivation).
     resolve_cache: moka::sync::Cache<String, ConventionTarget>,
     /// Keeps EndpointSlice-backed convention upstreams' pod instances live
@@ -247,6 +326,7 @@ impl RequestHandler {
             request_limits: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
+            stream_response_bodies: true,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -304,6 +384,7 @@ impl RequestHandler {
             request_limits: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
+            stream_response_bodies: true,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -365,6 +446,7 @@ impl RequestHandler {
             request_limits: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
+            stream_response_bodies: true,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -405,6 +487,7 @@ impl RequestHandler {
             request_limits: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
+            stream_response_bodies: true,
             resolve_cache: new_resolve_cache(),
             gateway_index: Arc::new(ArcSwap::from_pointee(VirtualGatewayIndex::default())),
             backend_watcher: None,
@@ -511,6 +594,13 @@ impl RequestHandler {
     pub fn set_body_streaming(&mut self, enabled: bool, buffer_size: usize) {
         self.stream_request_bodies = enabled;
         self.request_buffer_size = buffer_size;
+    }
+
+    /// Configure response body streaming: whether upstream response bodies
+    /// are forwarded as they arrive when no middleware needs them. See
+    /// `gateway.stream_response_bodies`.
+    pub fn set_response_streaming(&mut self, enabled: bool) {
+        self.stream_response_bodies = enabled;
     }
 
     /// Set the gateway-wide request limits (`None` disables enforcement).
@@ -1216,11 +1306,19 @@ impl RequestHandler {
             // A streamed body bypasses the chain: the closure hands it to the
             // proxy the first time the chain reaches the end. A middleware that
             // calls `next` again gets an error rather than an empty body.
+            // A streamed response body bypasses the chain the same way: the
+            // closure parks it in `response_slot` and sends an empty placeholder
+            // back through the middleware, tagged so it can be matched up again.
             let handler = self.clone();
             let was_streamed = streamed.is_some();
             let slot = Arc::new(std::sync::Mutex::new(streamed));
+            let response_slot: ResponseSlot = Arc::default();
+            let parked = Arc::clone(&response_slot);
+            let attempts = Arc::new(std::sync::atomic::AtomicU64::new(0));
             let final_handler = Box::new(move |req: Request<octopus_core::middleware::Body>| {
                 let handler = handler.clone();
+                let parked = Arc::clone(&parked);
+                let attempt = attempts.fetch_add(1, Ordering::Relaxed);
                 let body = slot
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1234,7 +1332,8 @@ impl RequestHandler {
                                 .to_string(),
                         ));
                     }
-                    handler.handle_proxy_request(req, body).await
+                    let response = handler.handle_proxy_request(req, body).await?;
+                    Ok(park_streamed_body(response, &parked, attempt))
                 })
                     as std::pin::Pin<
                         Box<
@@ -1250,13 +1349,12 @@ impl RequestHandler {
                 Arc::clone(&self.middleware_chain),
                 final_handler,
             );
-            return next.run(req).await.map(|r| r.map(Either::Left));
+            let response = next.run(req).await?;
+            return Ok(reattach_streamed_body(response, &response_slot));
         }
 
         // No middleware, handle directly
-        self.handle_proxy_request(req, streamed)
-            .await
-            .map(|r| r.map(Either::Left))
+        self.handle_proxy_request(req, streamed).await
     }
 
     /// Decide whether a request's body is streamed to the upstream rather than
@@ -1873,11 +1971,21 @@ impl RequestHandler {
         &self,
         mut req: Request<Full<Bytes>>,
         streamed: Option<StreamingBody>,
-    ) -> Result<Response<Full<Bytes>>> {
+    ) -> Result<Response<Body>> {
         let start_time = Instant::now();
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let host = Self::request_host(&req);
+
+        // The request as it reached the end of the chain, for the middleware
+        // to decide whether they need the response body.
+        let req_head =
+            (self.stream_response_bodies && !self.middleware_chain.is_empty()).then(|| {
+                let (parts, body) = std::mem::take(&mut req).into_parts();
+                let head = parts.clone();
+                req = Request::from_parts(parts, body);
+                head
+            });
 
         // Track active connections
         self.metrics_collector.increment_active_connections();
@@ -1906,7 +2014,7 @@ impl RequestHandler {
                 );
                 self.metrics_collector.decrement_active_connections();
 
-                return self.error_response(StatusCode::NOT_FOUND, "Route not found");
+                return self.error_response_body(StatusCode::NOT_FOUND, "Route not found");
             }
         };
 
@@ -1941,7 +2049,7 @@ impl RequestHandler {
                 );
                 self.metrics_collector.decrement_active_connections();
 
-                return self.error_response(
+                return self.error_response_body(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "No healthy upstream available",
                 );
@@ -1989,16 +2097,26 @@ impl RequestHandler {
                 let (parts, _) = req.into_parts();
                 let result = self
                     .proxy
-                    .proxy_streaming(Request::from_parts(parts, body), &instance, route.timeout)
+                    .proxy_streaming_unbuffered(
+                        Request::from_parts(parts, body),
+                        &instance,
+                        route.timeout,
+                    )
                     .await;
                 (result, Some(progress))
             }
             None => (
                 self.proxy
-                    .proxy_with_retry_timeout(req, &instance, route.timeout)
+                    .proxy_with_retry_unbuffered(req, &instance, route.timeout)
                     .await,
                 None,
             ),
+        };
+        // The response head is in. Stream its body to the client unless a
+        // middleware needs it, in which case read it into memory now.
+        let result = match result {
+            Ok(response) => self.stream_or_collect(req_head.as_ref(), response).await,
+            Err(e) => Err(e),
         };
         let latency = start_time.elapsed();
 
@@ -2083,10 +2201,10 @@ impl RequestHandler {
                                     .max_body_size
                                     .unwrap_or_else(|| limits.max_body_size()),
                             };
-                            return Ok(limits.violation_response(&violation));
+                            return Ok(limits.violation_response(&violation).map(Either::Left));
                         }
                     }
-                    return self.error_response(status, "Failed to read request body");
+                    return self.error_response_body(status, "Failed to read request body");
                 }
 
                 error!(
@@ -2096,7 +2214,7 @@ impl RequestHandler {
                     latency_ms = %latency.as_millis(),
                     "Proxy error"
                 );
-                self.error_response(StatusCode::BAD_GATEWAY, "Upstream error")
+                self.error_response_body(StatusCode::BAD_GATEWAY, "Upstream error")
             }
         }
     }
@@ -2205,6 +2323,57 @@ impl RequestHandler {
             .header("content-type", "text/plain")
             .body(Full::new(Bytes::from(message.to_string())))
             .map_err(|e| Error::Internal(format!("Failed to build error response: {e}")))
+    }
+
+    /// [`error_response`](Self::error_response) with the handler's body type.
+    fn error_response_body(&self, status: StatusCode, message: &str) -> Result<Response<Body>> {
+        self.error_response(status, message)
+            .map(|r| r.map(Either::Left))
+    }
+
+    /// Whether to stream this upstream response's body to the client: response
+    /// streaming is on, and no middleware in the chain needs the body for
+    /// `req_head` (the request as it reached the end of the chain, `None` when
+    /// there is no chain).
+    fn should_stream_response(
+        &self,
+        req_head: Option<&http::request::Parts>,
+        resp: &http::response::Parts,
+    ) -> bool {
+        if !self.stream_response_bodies {
+            return false;
+        }
+        req_head.is_none_or(|req| {
+            !self
+                .middleware_chain
+                .iter()
+                .any(|mw| mw.needs_response_body(req, resp))
+        })
+    }
+
+    /// Pass an upstream response on with its body streamed, or read the body
+    /// into memory first when [`should_stream_response`](Self::should_stream_response)
+    /// says a middleware needs it.
+    async fn stream_or_collect(
+        &self,
+        req_head: Option<&http::request::Parts>,
+        response: Response<Incoming>,
+    ) -> Result<Response<Body>> {
+        let (parts, body) = response.into_parts();
+        if self.should_stream_response(req_head, &parts) {
+            debug!(
+                status = parts.status.as_u16(),
+                size_hint = ?http_body::Body::size_hint(&body).exact(),
+                "Streaming response body to the client"
+            );
+            return Ok(Response::from_parts(parts, streaming(body)));
+        }
+        let bytes = body
+            .collect()
+            .await
+            .map_err(|e| Error::UpstreamConnection(e.to_string()))?
+            .to_bytes();
+        Ok(Response::from_parts(parts, buffered(bytes)))
     }
 
     /// Create a streaming-typed error response (for use in contexts returning `Body`)
@@ -3392,6 +3561,258 @@ mod tests {
     }
 
     // ── Request body streaming ─────────────────────────────────────────────
+
+    /// What [`ResponseSpy`] does with the chain's response.
+    #[derive(Debug, Clone, Copy)]
+    enum SpyMode {
+        /// Return the response it gets back.
+        PassThrough,
+        /// Ignore it and return a response of its own.
+        Replace,
+        /// Call `next` twice and return the second response.
+        CallTwice,
+        /// Call `next` twice and return the first response.
+        ReturnFirstOfTwo,
+    }
+
+    /// Records the response body size it sees and handles the response as
+    /// its [`SpyMode`] says.
+    #[derive(Debug)]
+    struct ResponseSpy {
+        needs_body: bool,
+        mode: SpyMode,
+        seen: Arc<std::sync::Mutex<Vec<usize>>>,
+    }
+
+    impl ResponseSpy {
+        fn with_log(
+            needs_body: bool,
+            mode: SpyMode,
+        ) -> (Arc<dyn Middleware>, Arc<std::sync::Mutex<Vec<usize>>>) {
+            let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let spy: Arc<dyn Middleware> = Arc::new(Self {
+                needs_body,
+                mode,
+                seen: Arc::clone(&seen),
+            });
+            (spy, seen)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Middleware for ResponseSpy {
+        fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+            false
+        }
+
+        fn needs_response_body(
+            &self,
+            _req: &http::request::Parts,
+            _resp: &http::response::Parts,
+        ) -> bool {
+            self.needs_body
+        }
+
+        async fn call(
+            &self,
+            req: Request<octopus_core::middleware::Body>,
+            next: octopus_core::middleware::Next,
+        ) -> Result<Response<octopus_core::middleware::Body>> {
+            let record = |resp: &Response<octopus_core::middleware::Body>| {
+                let len = http_body::Body::size_hint(resp.body()).exact().unwrap_or(0);
+                self.seen.lock().unwrap().push(len as usize);
+            };
+            match self.mode {
+                SpyMode::PassThrough => {
+                    let resp = next.run(req).await?;
+                    record(&resp);
+                    Ok(resp)
+                }
+                SpyMode::Replace => {
+                    let resp = next.run(req).await?;
+                    record(&resp);
+                    Ok(Response::builder()
+                        .status(StatusCode::IM_A_TEAPOT)
+                        .body(Full::new(Bytes::from_static(b"teapot")))
+                        .unwrap())
+                }
+                SpyMode::CallTwice | SpyMode::ReturnFirstOfTwo => {
+                    let (parts, body) = req.into_parts();
+                    let first = next
+                        .clone()
+                        .run(Request::from_parts(parts.clone(), body.clone()))
+                        .await?;
+                    let second = next.run(Request::from_parts(parts, body)).await?;
+                    record(&first);
+                    record(&second);
+                    Ok(if matches!(self.mode, SpyMode::CallTwice) {
+                        second
+                    } else {
+                        first
+                    })
+                }
+            }
+        }
+    }
+
+    const DOWNLOAD_LEN: usize = 64 * 1024;
+
+    async fn download_upstream() -> wiremock::MockServer {
+        let server = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw(vec![b'd'; DOWNLOAD_LEN], "application/octet-stream"),
+            )
+            .mount(&server)
+            .await;
+        server
+    }
+
+    /// A handler with one `GET /download` route to `upstream` and `chain`.
+    fn download_handler(
+        upstream: std::net::SocketAddr,
+        chain: Vec<Arc<dyn Middleware>>,
+    ) -> RequestHandler {
+        let router = Arc::new(Router::new());
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            upstream.ip().to_string(),
+            upstream.port(),
+        ));
+        router.register_upstream(cluster);
+        router
+            .add_route(
+                octopus_router::RouteBuilder::new()
+                    .method(http::Method::GET)
+                    .path("/download")
+                    .upstream_name("up")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        let client = HttpClient::with_timeout(Duration::from_secs(30));
+        let proxy = Arc::new(HttpProxy::new(client, ProxyConfig::default()));
+        RequestHandler::with_middleware(
+            router,
+            proxy,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::from(chain),
+        )
+    }
+
+    fn download_request() -> Request<Full<Bytes>> {
+        Request::builder()
+            .uri("http://gateway.test/download")
+            .body(Full::new(Bytes::new()))
+            .unwrap()
+    }
+
+    /// Whether the response body is streamed, and its bytes.
+    async fn read_response(resp: Response<Body>) -> (bool, Bytes) {
+        let streamed = matches!(resp.body(), Either::Right(_));
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (streamed, bytes)
+    }
+
+    #[tokio::test]
+    async fn response_streams_when_no_middleware_needs_the_body() {
+        let upstream = download_upstream().await;
+        let (spy, seen) = ResponseSpy::with_log(false, SpyMode::PassThrough);
+        let handler = download_handler(*upstream.address(), vec![spy]);
+
+        let resp = handler.handle(download_request()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (streamed, bytes) = read_response(resp).await;
+        assert!(streamed);
+        assert_eq!(bytes.len(), DOWNLOAD_LEN);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            vec![0],
+            "middleware saw the placeholder"
+        );
+    }
+
+    #[tokio::test]
+    async fn response_streams_without_a_middleware_chain() {
+        let upstream = download_upstream().await;
+        let handler = download_handler(*upstream.address(), vec![]);
+
+        let (streamed, bytes) =
+            read_response(handler.handle(download_request()).await.unwrap()).await;
+        assert!(streamed);
+        assert_eq!(bytes.len(), DOWNLOAD_LEN);
+    }
+
+    #[tokio::test]
+    async fn response_is_buffered_when_a_middleware_needs_the_body() {
+        let upstream = download_upstream().await;
+        let (spy, seen) = ResponseSpy::with_log(true, SpyMode::PassThrough);
+        let handler = download_handler(*upstream.address(), vec![spy]);
+
+        let (streamed, bytes) =
+            read_response(handler.handle(download_request()).await.unwrap()).await;
+        assert!(!streamed);
+        assert_eq!(bytes.len(), DOWNLOAD_LEN);
+        assert_eq!(*seen.lock().unwrap(), vec![DOWNLOAD_LEN]);
+    }
+
+    #[tokio::test]
+    async fn response_streaming_can_be_turned_off() {
+        let upstream = download_upstream().await;
+        let mut handler = download_handler(*upstream.address(), vec![]);
+        handler.set_response_streaming(false);
+
+        let (streamed, bytes) =
+            read_response(handler.handle(download_request()).await.unwrap()).await;
+        assert!(!streamed);
+        assert_eq!(bytes.len(), DOWNLOAD_LEN);
+    }
+
+    /// A middleware that returns a response of its own replaces the upstream
+    /// one entirely; the parked upstream body is dropped.
+    #[tokio::test]
+    async fn a_replaced_response_drops_the_streamed_body() {
+        let upstream = download_upstream().await;
+        let (spy, _) = ResponseSpy::with_log(false, SpyMode::Replace);
+        let handler = download_handler(*upstream.address(), vec![spy]);
+
+        let resp = handler.handle(download_request()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::IM_A_TEAPOT);
+        let (streamed, bytes) = read_response(resp).await;
+        assert!(!streamed);
+        assert_eq!(&bytes[..], b"teapot");
+    }
+
+    /// A middleware that calls `next` again (to retry) gets the last attempt's
+    /// body streamed.
+    #[tokio::test]
+    async fn calling_next_twice_streams_the_last_attempt() {
+        let upstream = download_upstream().await;
+        let (spy, seen) = ResponseSpy::with_log(false, SpyMode::CallTwice);
+        let handler = download_handler(*upstream.address(), vec![spy]);
+
+        let resp = handler.handle(download_request()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (streamed, bytes) = read_response(resp).await;
+        assert!(streamed);
+        assert_eq!(bytes.len(), DOWNLOAD_LEN);
+        assert_eq!(*seen.lock().unwrap(), vec![0, 0]);
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 2);
+    }
+
+    /// Returning an earlier attempt's placeholder, whose body was replaced by
+    /// a later attempt's, cannot be completed: a 502, not an empty 200.
+    #[tokio::test]
+    async fn returning_an_earlier_attempt_is_a_bad_gateway() {
+        let upstream = download_upstream().await;
+        let (spy, _) = ResponseSpy::with_log(false, SpyMode::ReturnFirstOfTwo);
+        let handler = download_handler(*upstream.address(), vec![spy]);
+
+        let resp = handler.handle(download_request()).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+    }
 
     /// Records the body size each request reached it with.
     #[derive(Debug)]
