@@ -353,6 +353,15 @@ impl Middleware for RequestLimits {
         false
     }
 
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // The chain's Body is already buffered (or, for a streamed request, an
         // empty placeholder), so this can only enforce the header-derived

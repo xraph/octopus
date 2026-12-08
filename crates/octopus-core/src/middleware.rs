@@ -44,6 +44,34 @@ pub trait Middleware: Send + Sync + fmt::Debug {
     fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
         true
     }
+
+    /// Whether this middleware reads, replaces or rewrites the body of the
+    /// upstream response `resp` (status, headers) to the request `req`.
+    ///
+    /// The gateway streams upstream response bodies straight to the client
+    /// rather than holding them in memory. It decides once the upstream's
+    /// response head has arrived: if no middleware in the chain returns `true`,
+    /// the response runs back through the chain with an **empty** placeholder
+    /// body, and the upstream's body is attached after the chain. A middleware
+    /// may still change the status and headers of such a response. One that
+    /// returns a different response object instead (an error, a cached copy)
+    /// replaces the upstream response entirely, and its body is dropped.
+    ///
+    /// `req` is the request as it reached the end of the chain.
+    ///
+    /// Defaults to `true`, so a middleware written without streaming in mind
+    /// keeps seeing the body. Return `false` when, for this request and
+    /// response, the middleware leaves the body alone, so large downloads can
+    /// stream through it. The answer must agree with what `call` then does: a
+    /// middleware that returns `false` and then compresses or caches the body
+    /// would see the empty placeholder.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        true
+    }
 }
 
 /// Type alias for the final handler function
