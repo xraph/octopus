@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn test_api_key_expiration() {
-        let past = SystemTime::now() - Duration::from_secs(3600);
+        let past = SystemTime::now() - Duration::from_hours(1);
         let key = ApiKey::new("key-123", "secret-key", "user-456", "Test key").expires_at(past);
 
         assert!(key.is_expired());

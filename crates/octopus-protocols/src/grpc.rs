@@ -394,11 +394,11 @@ mod tests {
         );
         assert_eq!(
             GrpcHandler::parse_grpc_timeout("1M"),
-            Some(Duration::from_secs(60))
+            Some(Duration::from_mins(1))
         );
         assert_eq!(
             GrpcHandler::parse_grpc_timeout("2H"),
-            Some(Duration::from_secs(7200))
+            Some(Duration::from_hours(2))
         );
         assert_eq!(
             GrpcHandler::parse_grpc_timeout("500u"),
