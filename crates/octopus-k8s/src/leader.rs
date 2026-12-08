@@ -7,9 +7,9 @@
 //! lease expires. The acquire/renew *decision* ([`can_acquire`]) is pure and
 //! unit-tested; the Kubernetes I/O loop is in [`run_leader_loop`].
 
+use jiff::{SignedDuration, Timestamp};
 use k8s_openapi::api::coordination::v1::{Lease, LeaseSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::MicroTime;
-use k8s_openapi::chrono::{DateTime, Duration, Utc};
 use kube::api::{Api, ObjectMeta, Patch, PatchParams};
 use kube::Client;
 
@@ -26,7 +26,7 @@ pub struct LeaseRecord {
     /// Current holder identity (`spec.holderIdentity`).
     pub holder: Option<String>,
     /// Last renewal time (`spec.renewTime`).
-    pub renew_time: Option<DateTime<Utc>>,
+    pub renew_time: Option<Timestamp>,
     /// Lease validity window (`spec.leaseDurationSeconds`).
     pub lease_duration_secs: Option<i64>,
 }
@@ -37,7 +37,7 @@ pub struct LeaseRecord {
 /// Acquirable when: there is no lease, it has no/empty holder, we already hold
 /// it (renewal), or the holder's lease has expired (`renewTime + duration`
 /// elapsed). A live lease held by someone else is not acquirable.
-pub fn can_acquire(current: Option<&LeaseRecord>, now: DateTime<Utc>, me: &str) -> bool {
+pub fn can_acquire(current: Option<&LeaseRecord>, now: Timestamp, me: &str) -> bool {
     let Some(record) = current else {
         return true; // no lease yet
     };
@@ -46,7 +46,12 @@ pub fn can_acquire(current: Option<&LeaseRecord>, now: DateTime<Utc>, me: &str) 
         Some(h) if h == me => true, // we hold it: renew
         Some(_) => match (record.renew_time, record.lease_duration_secs) {
             // Held by someone else: acquirable only once their lease has lapsed.
-            (Some(renew), Some(dur)) => now > renew + Duration::seconds(dur),
+            (Some(renew), Some(dur)) => match renew.checked_add(SignedDuration::from_secs(dur)) {
+                Ok(expiry) => now > expiry,
+                // Expiry outside the representable range: a huge window has
+                // not lapsed; a hugely negative one lapsed long ago.
+                Err(_) => dur < 0,
+            },
             // Missing timing info → treat as stale and acquirable.
             _ => true,
         },
@@ -87,7 +92,7 @@ async fn claim_lease(
     api: &Api<Lease>,
     namespace: &str,
     me: &str,
-    now: DateTime<Utc>,
+    now: Timestamp,
 ) -> kube::Result<()> {
     let lease = Lease {
         metadata: ObjectMeta {
@@ -118,7 +123,7 @@ async fn claim_lease(
 pub async fn run_leader_loop(client: Client, namespace: String, identity: String) {
     let api: Api<Lease> = Api::namespaced(client, &namespace);
     loop {
-        let now = Utc::now();
+        let now = Timestamp::now();
         match read_lease(&api).await {
             Ok(current) => {
                 if can_acquire(current.as_ref(), now, &identity) {
@@ -140,7 +145,7 @@ pub async fn run_leader_loop(client: Client, namespace: String, identity: String
 pub async fn acquire_leadership(client: &Client, namespace: &str, identity: &str) {
     let api: Api<Lease> = Api::namespaced(client.clone(), namespace);
     loop {
-        let now = Utc::now();
+        let now = Timestamp::now();
         match read_lease(&api).await {
             Ok(current) if can_acquire(current.as_ref(), now, identity) => {
                 match claim_lease(&api, namespace, identity, now).await {
@@ -163,8 +168,8 @@ pub async fn acquire_leadership(client: &Client, namespace: &str, identity: &str
 mod tests {
     use super::*;
 
-    fn ts(s: &str) -> DateTime<Utc> {
-        DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
+    fn ts(s: &str) -> Timestamp {
+        s.parse().unwrap()
     }
 
     #[test]
@@ -211,6 +216,18 @@ mod tests {
             lease_duration_secs: Some(15),
         };
         // 20s > 15s window: expired, may take over.
+        assert!(can_acquire(Some(&r), ts("2026-01-01T00:00:20Z"), "me"));
+    }
+
+    #[test]
+    fn out_of_range_lease_window_does_not_panic() {
+        let mut r = LeaseRecord {
+            holder: Some("other".into()),
+            renew_time: Some(ts("2026-01-01T00:00:00Z")),
+            lease_duration_secs: Some(i64::MAX),
+        };
+        assert!(!can_acquire(Some(&r), ts("2026-01-01T00:00:20Z"), "me"));
+        r.lease_duration_secs = Some(i64::MIN);
         assert!(can_acquire(Some(&r), ts("2026-01-01T00:00:20Z"), "me"));
     }
 }

@@ -21,6 +21,15 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
 - A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
+- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
+- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
+- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
+
+### Security
+
+- `kube` 0.96 → 4.2.1 (RUSTSEC-2026-0600: the `openssl-tls` connector trusted OpenSSL's default CA store as well as the cluster CA; Octopus only enables `rustls-tls`, but 0.96 has no patched release). `k8s-openapi` moves to 0.28 and `schemars` to 1.x with it.
+- `url` 2.5.9 (RUSTSEC-2026-0592) and `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
 
 ## [0.5.0] - 2026-10-23
 
