@@ -228,6 +228,11 @@ impl fmt::Debug for JwtAuth {
 
 #[async_trait]
 impl Middleware for JwtAuth {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> CoreResult<Response<Body>> {
         let path = req.uri().path();
 

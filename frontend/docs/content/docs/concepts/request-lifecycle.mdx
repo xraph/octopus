@@ -68,7 +68,7 @@ inflates request metrics or holds up graceful shutdown. See
 <Step>
 ### Protocol detection
 
-Before the request body is buffered, the handler checks for protocols that need
+Before the request body is read, the handler checks for protocols that need
 streaming or upgrades, in this order:
 
 - **WebSocket**: a `Connection: Upgrade` / `Upgrade: websocket` request is
@@ -83,7 +83,9 @@ streaming or upgrades, in this order:
 Internal routes are also intercepted here: `/__admin` (admin API/dashboard) and
 the FARP API/push routes (`/__farp`, `/__/farp`, `/_farp/v1`, and the
 `/docs`/`/swagger`/`/redoc` doc UIs). Everything else falls through to the plain
-HTTP path, where the body is buffered into memory before proxying.
+HTTP path, where a small body is buffered into memory and a large one (or one of
+unknown length) is set aside to be streamed to the upstream after the middleware
+chain. See [Request bodies](/docs/configuration/gateway#request-bodies).
 </Step>
 
 <Step>
@@ -162,12 +164,17 @@ upstream. If no instance can be selected, the gateway returns `503`. See
 <Step>
 ### Proxy and response
 
-The proxy forwards the request to the selected instance (`proxy_with_retry`),
-adding forwarding headers, including an `X-Request-ID` toward the upstream when
+The proxy forwards the request to the selected instance, adding forwarding headers, including an `X-Request-ID` toward the upstream when
 absent. The upstream response flows back out through the chain: the compression
 middleware compresses the body, latency and outcome are recorded to metrics and
 the activity log, and the response is written to the client. Upstream failures
 surface as `502 Bad Gateway`.
+
+A buffered request body goes through `proxy_with_retry`, which can retry it. A
+body too large to buffer, or of unknown length, was set aside before the
+middleware chain (which saw an empty body) and is streamed to the upstream here,
+once, without retry. Each attempt is bounded by the route's `timeout`, or
+`gateway.request_timeout`. See [Request bodies](/docs/configuration/gateway#request-bodies).
 </Step>
 
 </Steps>
@@ -178,7 +185,9 @@ surface as `502 Bad Gateway`.
 | --- | --- |
 | `101 Switching Protocols` | Successful WebSocket upgrade (after the upstream connects). |
 | `401` / `403` | Auth gateway rejects authentication / authorization. |
+| `400` | The client broke off a streamed request body. |
 | `404` | No route matches the request. |
+| `413 Payload Too Large` | The body exceeds `max_body_size`, by `Content-Length` or as counted while reading or streaming it. |
 | `421 Misdirected Request` | Host disagrees with the negotiated TLS SNI (anti-spoofing). |
 | `502 Bad Gateway` | Upstream connection or proxy error. |
 | `503 Service Unavailable` | No healthy upstream instance available. |

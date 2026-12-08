@@ -197,6 +197,7 @@ impl RouteConfig {
             require_scopes: Vec::new(),
             authz_rule: None,
             timeout: self.timeout_ms.map(std::time::Duration::from_millis),
+            buffer_request_body: false,
             rate_limit: self.rate_limit.as_ref().map(|rl| {
                 octopus_config::types::RouteRateLimitConfig {
                     requests_per_window: rl.requests_per_second,

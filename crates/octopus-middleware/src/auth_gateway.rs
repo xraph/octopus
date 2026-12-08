@@ -175,6 +175,11 @@ impl AuthGatewayMiddleware {
 
 #[async_trait::async_trait]
 impl Middleware for AuthGatewayMiddleware {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(
         &self,
         mut req: Request<Full<Bytes>>,

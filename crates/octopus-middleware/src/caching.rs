@@ -278,6 +278,11 @@ impl fmt::Debug for Caching {
 
 #[async_trait]
 impl Middleware for Caching {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         if !self.config.enabled {
             return next.run(req).await;

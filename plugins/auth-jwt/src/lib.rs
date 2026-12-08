@@ -160,6 +160,11 @@ impl Plugin for JwtAuthPlugin {
 
 #[async_trait]
 impl Middleware for JwtAuthPlugin {
+    /// Never reads the request body, so uploads can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Full<Bytes>>, next: Next) -> Result<Response<Full<Bytes>>> {
         // Extract token
         let token = self

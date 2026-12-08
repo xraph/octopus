@@ -144,10 +144,34 @@ pub struct GatewayConfig {
 
     /// Max request body size (bytes)
     ///
-    /// Enforced before the body is buffered. `gateway.request_limits` can
-    /// override this and adds header/URI limits.
+    /// Enforced whether the body is buffered or streamed: a `Content-Length`
+    /// over the limit is answered `413` before anything is forwarded, and a
+    /// body without one is counted as it streams and aborted once it passes
+    /// the limit. `gateway.request_limits` can override this and adds
+    /// header/URI limits.
     #[serde(default = "default_max_body_size")]
     pub max_body_size: usize,
+
+    /// Stream request bodies to the upstream instead of buffering them.
+    ///
+    /// When `true` (the default), a body larger than `request_buffer_size`,
+    /// or of unknown length (chunked, or HTTP/2 without `Content-Length`), is
+    /// forwarded as it arrives with bounded memory, and is sent once, without
+    /// retry. Bodies are still buffered for internal endpoints, for routes with
+    /// `buffer_request_body: true` and when a middleware needs the body. Set to
+    /// `false` to buffer every body in memory (up to `max_body_size`), as
+    /// earlier releases did.
+    #[serde(default = "default_true")]
+    pub stream_request_bodies: bool,
+
+    /// Largest request body, in bytes, that is buffered rather than streamed.
+    ///
+    /// A body whose length is known up front (`Content-Length`, or an HTTP/3
+    /// body) and is at most this size is read into memory, so the proxy can
+    /// retry it. Larger bodies, and bodies of unknown length, are streamed and
+    /// never retried. Default: 1 MiB.
+    #[serde(default = "default_request_buffer_size")]
+    pub request_buffer_size: usize,
 
     /// Gateway-wide request limits (body, headers, URI)
     #[serde(default)]
@@ -850,9 +874,20 @@ pub struct RouteConfig {
     #[serde(default)]
     pub authz_rule: Option<String>,
 
-    /// Per-route request timeout override
+    /// Per-route request timeout override.
+    ///
+    /// Bounds each upstream attempt, from sending the request (the whole body,
+    /// for a streamed upload) to receiving the response head, in place of
+    /// `gateway.request_timeout`. Set it longer than `request_timeout` on
+    /// upload routes so a long upload is not cut off.
     #[serde(default, with = "humantime_serde::option")]
     pub timeout: Option<Duration>,
+
+    /// Always buffer this route's request bodies in memory (up to
+    /// `gateway.max_body_size`) instead of streaming large ones, so they can
+    /// be retried. Default `false`.
+    #[serde(default)]
+    pub buffer_request_body: bool,
 
     /// Per-route rate limit
     #[serde(default)]
@@ -978,6 +1013,7 @@ impl RouteConfig {
         if let Some(timeout) = self.timeout {
             builder = builder.timeout(Some(timeout));
         }
+        builder = builder.buffer_request_body(self.buffer_request_body);
         if let Some(ref cors_cfg) = self.cors {
             builder = builder.cors(Some(octopus_router::RouteCorsOverride {
                 allowed_origins: cors_cfg.allowed_origins.clone(),
@@ -1110,6 +1146,10 @@ fn default_shutdown_timeout() -> Duration {
 
 fn default_max_body_size() -> usize {
     10 * 1024 * 1024 // 10 MB
+}
+
+fn default_request_buffer_size() -> usize {
+    1024 * 1024 // 1 MiB
 }
 
 fn default_lb_policy() -> String {
@@ -1790,7 +1830,9 @@ impl Default for GraphQLConfig {
     }
 }
 
-/// Gateway-wide request limits, enforced before the request body is buffered.
+/// Gateway-wide request limits. Header and URI limits (and a declared
+/// `Content-Length`) are enforced before the request body is read; the body
+/// size is also counted as the body is buffered or streamed.
 ///
 /// Each limit is opt-in via `Option`. `None` means "not enforced", so upgrading
 /// an existing deployment cannot start rejecting traffic that worked before.

@@ -684,9 +684,10 @@ impl Server {
         // Anti host-spoofing (Host == TLS SNI), gated by config.
         handler.set_enforce_sni_check(self.config.gateway.enforce_sni_check);
 
-        // Gateway-wide request limits, enforced before the body is buffered.
-        // Must be set on the handler rather than added to the middleware chain:
-        // the chain runs on an already-collected Full<Bytes> body.
+        // Gateway-wide request limits, enforced by the handler before a body is
+        // buffered and while one streams. Must be set on the handler rather than
+        // added to the middleware chain: the chain only ever sees a buffered
+        // (or, for a streamed request, empty) Full<Bytes> body.
         let limits_config = &self.config.gateway.request_limits;
         if limits_config.enabled {
             let limits = octopus_middleware::RequestLimits::from_config(
@@ -702,9 +703,21 @@ impl Server {
             handler.set_request_limits(Some(limits));
         } else {
             tracing::warn!(
-                "Request limits disabled: request bodies are buffered without a size cap"
+                "Request limits disabled: request bodies are buffered or streamed without a size cap"
             );
         }
+
+        // Request body streaming: bodies too large to buffer (or of unknown
+        // length) go to the upstream as they arrive, with bounded memory.
+        handler.set_body_streaming(
+            self.config.gateway.stream_request_bodies,
+            self.config.gateway.request_buffer_size,
+        );
+        tracing::info!(
+            stream_request_bodies = self.config.gateway.stream_request_bodies,
+            request_buffer_size = self.config.gateway.request_buffer_size,
+            "Request body streaming configured"
+        );
 
         // Share the operator's virtual gateway index so the handler can resolve a
         // request's gateway by host (e.g. gateway-level CORS preflight).
@@ -1439,6 +1452,7 @@ impl ServerBuilder {
                     r.require_scopes = rc.require_scopes.clone();
                     r.authz_rule = rc.authz_rule.clone();
                     r.timeout = rc.timeout;
+                    r.buffer_request_body = rc.buffer_request_body;
                     r.proxy = rc.proxy_spec();
                     if let Some(rl) = &rc.rate_limit {
                         r.rate_limit = Some(RateLimit {
@@ -1662,6 +1676,8 @@ mod tests {
                 shutdown_timeout: Duration::from_secs(30),
                 pre_stop_delay: Duration::from_secs(5),
                 max_body_size: 10 * 1024 * 1024,
+                stream_request_bodies: true,
+                request_buffer_size: 1024 * 1024,
                 request_limits: Default::default(),
                 tls: None,
                 compression: CompressionConfig::default(),

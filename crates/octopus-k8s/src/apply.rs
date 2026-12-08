@@ -112,7 +112,8 @@ fn build_route(route: &IntermediateRoute, policy: Option<&GatewayPolicy>) -> Res
         .require_roles(&route.require_roles)
         .require_scopes(&route.require_scopes)
         .authz_rule(route.authz_rule.as_deref())
-        .timeout(timeout);
+        .timeout(timeout)
+        .buffer_request_body(route.buffer_request_body);
 
     if let Some(prefix) = &route.strip_prefix {
         builder = builder.strip_prefix(prefix);

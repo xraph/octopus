@@ -2,6 +2,26 @@
 
 All notable changes to the Octopus API Gateway project will be documented in this file.
 
+## [Unreleased]
+
+Request bodies now stream to the upstream instead of being read into memory first, so an upload of any size passes through the gateway with bounded memory. A 5 GiB `max_body_size` no longer needs a gateway with 5 GiB of memory to spare. A 512 MiB upload through the gateway now grows the heap by about 3 MiB, where buffering it took about 1 GiB.
+
+### Added
+
+- `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
+- `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
+- `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
+- `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
+
+### Changed
+
+- Retries apply only to buffered bodies. A request whose body was streamed (larger than `request_buffer_size`, or of unknown length) is sent once, with no retry. Requests with no body or a small one retry as before. Bodies between 1 MiB and `max_body_size` used to be retried and no longer are, unless you raise `request_buffer_size` or set `buffer_request_body` on the route.
+- `max_body_size` is enforced on streamed bodies too. A `Content-Length` over the limit still gets `413` before anything is forwarded. A streamed body without one is counted as it passes, and when it crosses the limit the upstream request is aborted and the client gets `413`.
+- A client that breaks off a streamed upload gets `400`, and the failure no longer counts against the upstream's circuit breaker.
+- `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
+- A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
+- The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+
 ## [0.6.0] - 2026-12-07
 
 Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.

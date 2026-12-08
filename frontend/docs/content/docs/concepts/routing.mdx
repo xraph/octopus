@@ -329,6 +329,11 @@ routes:
   [Upstreams](/docs/configuration/upstreams).
 </Callout>
 
+Only requests whose body is buffered are retried. A body larger than
+`gateway.request_buffer_size`, or of unknown length, is streamed to the upstream
+and sent once; a route can set `buffer_request_body: true` to buffer (and so
+retry) every body. See [Request bodies](/docs/configuration/gateway#request-bodies).
+
 ## Load Balancing
 
 Load-balancing policy is set on the **upstream** via `lb_policy`, not on the

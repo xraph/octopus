@@ -129,6 +129,11 @@ impl fmt::Debug for Retry {
 
 #[async_trait]
 impl Middleware for Retry {
+    /// Retrying replays the request, which needs a buffered body.
+    fn needs_request_body(&self, parts: &http::request::Parts) -> bool {
+        self.is_method_retryable(&parts.method)
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Non-retryable methods pass through immediately
         if !self.is_method_retryable(req.method()) {

@@ -1,5 +1,6 @@
 //! HTTP proxy implementation with zero-copy streaming
 
+use crate::body::{full_body, StreamingBody};
 use crate::client::{Body, HttpClient};
 use crate::pool::ConnectionPool;
 use crate::retry::{RetryContext, RetryPolicy};
@@ -10,6 +11,7 @@ use hyper::body::Incoming;
 use octopus_core::{Error, Result, UpstreamInstance};
 use octopus_health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::time::sleep;
 use tracing::{debug, instrument, warn};
 
@@ -201,17 +203,37 @@ impl HttpProxy {
         Ok(Response::from_parts(parts, Full::new(body_bytes)))
     }
 
-    /// Proxy a pre-buffered request with retry logic and circuit breaker
+    /// Proxy a pre-buffered request with retry logic and circuit breaker,
+    /// bounded per attempt by the client's default timeout.
     ///
-    /// Takes a `Request<Full<Bytes>>` whose body is cheap to clone (Bytes is
-    /// reference-counted), so we can rebuild the request on each retry attempt.
-    /// Returns a fully buffered `Response<Full<Bytes>>`.
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
+    /// See [`proxy_with_retry_timeout`](Self::proxy_with_retry_timeout).
     pub async fn proxy_with_retry(
         &self,
         req: Request<Full<Bytes>>,
         upstream: &UpstreamInstance,
     ) -> Result<Response<Full<Bytes>>> {
+        self.proxy_with_retry_timeout(req, upstream, None).await
+    }
+
+    /// Proxy a pre-buffered request with retry logic and circuit breaker
+    ///
+    /// Takes a `Request<Full<Bytes>>` whose body is cheap to clone (Bytes is
+    /// reference-counted), so we can rebuild the request on each retry attempt.
+    /// Returns a fully buffered `Response<Full<Bytes>>`.
+    ///
+    /// Each attempt is bounded by `timeout`, or the client's default timeout
+    /// (`gateway.request_timeout`) when `None`.
+    ///
+    /// This is the only path that retries: a streamed body
+    /// ([`proxy_streaming`](Self::proxy_streaming)) is sent once.
+    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
+    pub async fn proxy_with_retry_timeout(
+        &self,
+        req: Request<Full<Bytes>>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+    ) -> Result<Response<Full<Bytes>>> {
+        let timeout = timeout.unwrap_or_else(|| self.client.timeout());
         // Check circuit breaker first
         if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
             warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
@@ -271,7 +293,10 @@ impl HttpProxy {
             );
 
             // Send request
-            let send_result = self.client.send(new_req, upstream).await;
+            let send_result = self
+                .client
+                .send_body(new_req.map(full_body), upstream, timeout)
+                .await;
 
             // Process result
             match send_result {
@@ -359,6 +384,75 @@ impl HttpProxy {
         }
     }
 
+    /// Proxy a request whose body is streamed to the upstream as it arrives.
+    ///
+    /// The body is forwarded once: there is **no retry**, because the bytes
+    /// already sent cannot be replayed. (A request handed back unsent by a
+    /// closed pooled connection still goes out on another connection; see
+    /// [`HttpClient::send_body`].) The attempt, including the whole upload, is
+    /// bounded by `timeout`, or the client's default timeout when `None`.
+    ///
+    /// When the stream fails on the client's side (the body passed
+    /// `max_body_size`, or the client went away), the error is returned
+    /// without counting against the upstream's circuit breaker; the body's
+    /// [`StreamProgress`](crate::body::StreamProgress) tells the caller which.
+    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
+    pub async fn proxy_streaming(
+        &self,
+        req: Request<StreamingBody>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+    ) -> Result<Response<Full<Bytes>>> {
+        if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
+            warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
+            return Err(Error::CircuitBreakerOpen(upstream.id.clone()));
+        }
+
+        let timeout = timeout.unwrap_or_else(|| self.client.timeout());
+        let progress = req.body().progress();
+        let mut req = req;
+        *req.uri_mut() = self.upstream_uri_for(&req, upstream)?;
+        self.apply_upstream_headers(&mut req, upstream)?;
+
+        debug!(
+            method = %req.method(),
+            uri = %req.uri(),
+            timeout_ms = timeout.as_millis(),
+            "Streaming request body to upstream (single attempt, no retry)"
+        );
+
+        let result = match self
+            .client
+            .send_body(
+                req.map(StreamingBody::into_upstream_body),
+                upstream,
+                timeout,
+            )
+            .await
+        {
+            Ok(response) => {
+                let (parts, body) = response.into_parts();
+                body.collect()
+                    .await
+                    .map(|collected| Response::from_parts(parts, Full::new(collected.to_bytes())))
+                    .map_err(|e| Error::UpstreamConnection(e.to_string()))
+            }
+            Err(e) => Err(e),
+        };
+
+        if self.config.enable_circuit_breaker {
+            match &result {
+                Ok(_) => self.circuit_breaker.record_success(&upstream.id),
+                // A body the client broke off, or one over the size limit, says
+                // nothing about the upstream's health.
+                Err(_) if progress.outcome().is_client_side_failure() => {}
+                Err(_) => self.circuit_breaker.record_failure(&upstream.id),
+            }
+        }
+
+        result
+    }
+
     /// Build the upstream URI
     fn build_upstream_uri(&self, req: &Request<Body>, upstream: &UpstreamInstance) -> Result<Uri> {
         let path_and_query = req
@@ -426,6 +520,20 @@ impl HttpProxy {
         req: &Request<Full<Bytes>>,
         upstream: &UpstreamInstance,
     ) -> Result<Uri> {
+        self.upstream_uri_for(req, upstream)
+    }
+
+    /// Transform request headers for a Full<Bytes> request
+    fn transform_headers_full(
+        &self,
+        req: &mut Request<Full<Bytes>>,
+        upstream: &UpstreamInstance,
+    ) -> Result<()> {
+        self.apply_upstream_headers(req, upstream)
+    }
+
+    /// Build the upstream URI for a request with any body type.
+    fn upstream_uri_for<B>(&self, req: &Request<B>, upstream: &UpstreamInstance) -> Result<Uri> {
         let path_and_query = req
             .uri()
             .path_and_query()
@@ -442,10 +550,11 @@ impl HttpProxy {
             .map_err(|e| Error::UpstreamConnection(format!("Invalid upstream URI: {e}")))
     }
 
-    /// Transform request headers for a Full<Bytes> request
-    fn transform_headers_full(
+    /// Apply the upstream request headers (Host, X-Forwarded-Proto, custom
+    /// headers) to a request with any body type.
+    fn apply_upstream_headers<B>(
         &self,
-        req: &mut Request<Full<Bytes>>,
+        req: &mut Request<B>,
         upstream: &UpstreamInstance,
     ) -> Result<()> {
         let headers = req.headers_mut();
