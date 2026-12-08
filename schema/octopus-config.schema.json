@@ -164,6 +164,11 @@
           "description": "Stream request bodies larger than request_buffer_size, or of unknown length, to the upstream instead of buffering them. Streamed bodies are sent once, without retry. false buffers every body.",
           "default": true
         },
+        "stream_response_bodies": {
+          "type": "boolean",
+          "description": "Stream upstream response bodies to the client instead of buffering them, unless a middleware needs the body (compressing, caching or rewriting it). false buffers every response body.",
+          "default": true
+        },
         "request_buffer_size": {
           "type": "integer",
           "description": "Largest request body of known length, in bytes, that is buffered (and so can be retried) rather than streamed",

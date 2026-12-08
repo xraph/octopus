@@ -39,6 +39,7 @@ an upstream) or supplied through plugins.
 | Request timeout | `gateway.request_timeout`, overridable per route via `routes[].timeout` — see [Gateway](/docs/configuration/gateway) and [Routes](/docs/configuration/routes). |
 | Body size limit | `gateway.max_body_size` — see [Gateway](/docs/configuration/gateway). |
 | Request body streaming | `gateway.stream_request_bodies` / `gateway.request_buffer_size`, plus per-route `routes[].buffer_request_body` — see [Request bodies](/docs/configuration/gateway#request-bodies). |
+| Response body streaming | `gateway.stream_response_bodies` — see [Response bodies](/docs/configuration/gateway#response-bodies). |
 | TLS / mTLS termination | `gateway.tls` — see [TLS](/docs/configuration/tls). |
 | Health checks / circuit breaking | Per-upstream `health_check` / `circuit_breaker` — see [Upstreams](/docs/configuration/upstreams). |
 | Everything else | The `plugins` array — see [below](#plugins). |
@@ -71,6 +72,26 @@ they don't either.
 
 A middleware that calls `next.run` more than once on a streamed request gets an error on the second
 call rather than an empty body; such middleware must return `true`.
+
+## Response bodies
+
+Upstream response bodies stream to the client the same way. Once the upstream's status and headers
+arrive, the gateway asks every middleware in the chain
+`Middleware::needs_response_body(&self, req: &http::request::Parts, resp: &http::response::Parts) -> bool`.
+If none answers `true`, the response runs back through the chain with an **empty** placeholder
+body, and the upstream's body is attached after the chain. Otherwise the body is read into memory
+first and every middleware sees it.
+
+The default is again `true`. Return `false` when, for that request and response, the middleware
+leaves the body alone. The answer has to match what `call` then does: compression answers `true`
+only for a response it will compress, caching only for one it will store. Built-in middleware
+already does this; of the shipped implementations only compression, caching, deduplication and
+body transforms with response rules ask for the body, and only when they will use it.
+
+On a streamed response a middleware may change the status and headers. One that returns a
+different response object (an error, a cached copy) replaces the upstream response, and the
+upstream body is dropped. A middleware that calls `next.run` more than once gets the body of the
+response it returns, provided that is the last one it received.
 
 ## Plugins
 

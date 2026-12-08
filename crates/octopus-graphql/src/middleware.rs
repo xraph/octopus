@@ -98,6 +98,15 @@ impl Middleware for GraphQlMiddleware {
         parts.uri.path() == self.endpoint
     }
 
+    /// Validates requests only; the upstream's response passes through as is.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Only intercept the configured endpoint; everything else flows through.
         if req.uri().path() != self.endpoint {

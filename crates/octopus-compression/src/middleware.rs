@@ -32,6 +32,26 @@ impl Middleware for CompressionMiddleware {
         false
     }
 
+    /// Needs the body only of a response it will compress: the client accepts
+    /// a configured encoding and the response is a successful, compressible,
+    /// not-yet-encoded one. Everything else (downloads of binary content,
+    /// clients that ask for no encoding) streams through.
+    fn needs_response_body(
+        &self,
+        req: &http::request::Parts,
+        resp: &http::response::Parts,
+    ) -> bool {
+        self.config.enabled
+            && Compressor::negotiate_algorithm(
+                req.headers
+                    .get(http::header::ACCEPT_ENCODING)
+                    .and_then(|v| v.to_str().ok()),
+                &self.config.algorithms,
+            )
+            .is_some()
+            && should_compress_head(resp.status, &resp.headers, &self.config)
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         if !self.config.enabled {
             return next.run(req).await;
@@ -82,16 +102,22 @@ impl Middleware for CompressionMiddleware {
 
 /// Check if response should be compressed
 fn should_compress_response(response: &Response<Body>, config: &CompressionConfig) -> bool {
+    should_compress_head(response.status(), response.headers(), config)
+}
+
+/// [`should_compress_response`] on a response head.
+fn should_compress_head(
+    status: StatusCode,
+    headers: &http::HeaderMap,
+    config: &CompressionConfig,
+) -> bool {
     // Don't compress if already encoded
-    if response
-        .headers()
-        .contains_key(http::header::CONTENT_ENCODING)
-    {
+    if headers.contains_key(http::header::CONTENT_ENCODING) {
         return false;
     }
 
     // Check content type
-    if let Some(content_type) = response.headers().get(http::header::CONTENT_TYPE) {
+    if let Some(content_type) = headers.get(http::header::CONTENT_TYPE) {
         if let Ok(ct) = content_type.to_str() {
             if !config.is_compressible_content_type(ct) {
                 return false;
@@ -100,7 +126,7 @@ fn should_compress_response(response: &Response<Body>, config: &CompressionConfi
     }
 
     // Check status code (only compress successful responses)
-    response.status().is_success()
+    status.is_success()
 }
 
 /// Compress response body
@@ -161,6 +187,61 @@ mod tests {
     use super::*;
     use bytes::Bytes;
     use http::header::{ACCEPT_ENCODING, CONTENT_TYPE};
+
+    fn heads(
+        accept_encoding: Option<&str>,
+        status: u16,
+        response_headers: &[(&str, &str)],
+    ) -> (http::request::Parts, http::response::Parts) {
+        let mut req = http::Request::builder().uri("/");
+        if let Some(ae) = accept_encoding {
+            req = req.header(http::header::ACCEPT_ENCODING, ae);
+        }
+        let (req, ()) = req.body(()).unwrap().into_parts();
+        let mut resp = http::Response::builder().status(status);
+        for (name, value) in response_headers {
+            resp = resp.header(*name, *value);
+        }
+        let (resp, ()) = resp.body(()).unwrap().into_parts();
+        (req, resp)
+    }
+
+    /// The body is needed exactly when `call` would compress it.
+    #[test]
+    fn needs_the_response_body_only_to_compress_it() {
+        let mw = CompressionMiddleware::new(CompressionConfig::default());
+        let json = [("content-type", "application/json")];
+        let needs = |ae, status, headers: &[(&str, &str)]| {
+            let (req, resp) = heads(ae, status, headers);
+            mw.needs_response_body(&req, &resp)
+        };
+        assert!(needs(Some("gzip"), 200, &json));
+        // Binary content, no accepted encoding, already encoded, an error
+        // status: passed through untouched, so streamed.
+        assert!(!needs(
+            Some("gzip"),
+            200,
+            &[("content-type", "application/octet-stream")]
+        ));
+        assert!(!needs(None, 200, &json));
+        assert!(!needs(Some("identity"), 200, &json));
+        assert!(!needs(
+            Some("gzip"),
+            200,
+            &[
+                ("content-type", "application/json"),
+                ("content-encoding", "br")
+            ]
+        ));
+        assert!(!needs(Some("gzip"), 500, &json));
+
+        let off = CompressionMiddleware::new(CompressionConfig {
+            enabled: false,
+            ..Default::default()
+        });
+        let (req, resp) = heads(Some("gzip"), 200, &json);
+        assert!(!off.needs_response_body(&req, &resp));
+    }
 
     #[tokio::test]
     async fn test_middleware_disabled() {

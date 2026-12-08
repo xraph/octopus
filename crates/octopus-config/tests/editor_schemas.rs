@@ -14,6 +14,7 @@ gateway:
   max_body_size: 5368709120
   stream_request_bodies: true
   request_buffer_size: 1048576
+  stream_response_bodies: true
 admin:
   listen: "0.0.0.0:9090"
   require_auth: true

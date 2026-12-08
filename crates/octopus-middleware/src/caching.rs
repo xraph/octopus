@@ -250,7 +250,12 @@ impl Caching {
 
     /// Check if the request itself has Cache-Control: no-cache
     fn request_bypasses_cache(req: &Request<Body>) -> bool {
-        if let Some(cc) = req.headers().get("cache-control") {
+        Self::headers_bypass_cache(req.headers())
+    }
+
+    /// [`request_bypasses_cache`](Self::request_bypasses_cache) on request headers.
+    fn headers_bypass_cache(headers: &HeaderMap) -> bool {
+        if let Some(cc) = headers.get("cache-control") {
             if let Ok(cc_str) = cc.to_str() {
                 let lower = cc_str.to_lowercase();
                 return lower.contains("no-cache") || lower.contains("no-store");
@@ -281,6 +286,19 @@ impl Middleware for Caching {
     /// Never reads the request body, so uploads can stream through.
     fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
         false
+    }
+
+    /// Needs the body of a response it will store: a cacheable method, no
+    /// request bypass, a cacheable status and a TTL. Anything else streams.
+    fn needs_response_body(
+        &self,
+        req: &http::request::Parts,
+        resp: &http::response::Parts,
+    ) -> bool {
+        self.is_cacheable_method(&req.method)
+            && !Self::headers_bypass_cache(&req.headers)
+            && self.is_cacheable_status(resp.status)
+            && self.extract_ttl(&resp.headers).is_some()
     }
 
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
@@ -367,6 +385,41 @@ mod tests {
     use super::*;
     use octopus_core::Error;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    fn heads(
+        method: &str,
+        request_headers: &[(&str, &str)],
+        status: u16,
+        response_headers: &[(&str, &str)],
+    ) -> (http::request::Parts, http::response::Parts) {
+        let mut req = http::Request::builder().method(method).uri("/");
+        for (name, value) in request_headers {
+            req = req.header(*name, *value);
+        }
+        let (req, ()) = req.body(()).unwrap().into_parts();
+        let mut resp = http::Response::builder().status(status);
+        for (name, value) in response_headers {
+            resp = resp.header(*name, *value);
+        }
+        let (resp, ()) = resp.body(()).unwrap().into_parts();
+        (req, resp)
+    }
+
+    /// The body is needed only for a response that will be stored.
+    #[test]
+    fn needs_the_response_body_only_to_store_it() {
+        let mw = Caching::new();
+        let needs =
+            |method, req_headers: &[(&str, &str)], status, resp_headers: &[(&str, &str)]| {
+                let (req, resp) = heads(method, req_headers, status, resp_headers);
+                mw.needs_response_body(&req, &resp)
+            };
+        assert!(needs("GET", &[], 200, &[]));
+        assert!(!needs("POST", &[], 200, &[]));
+        assert!(!needs("GET", &[("cache-control", "no-cache")], 200, &[]));
+        assert!(!needs("GET", &[], 500, &[]));
+        assert!(!needs("GET", &[], 200, &[("cache-control", "no-store")]));
+    }
 
     #[derive(Debug)]
     struct CountingHandler {
