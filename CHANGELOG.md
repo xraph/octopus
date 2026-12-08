@@ -19,6 +19,10 @@ Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-re
 
 - The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
 - Library API: `SchemaManifest::route_table` holds `RouteTableEntry` values (the farp `RouteDescriptor`, flattened, plus `max_body_size`). `set_route_table` still takes descriptors, and `set_route_entries` takes entries.
+- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
+- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
+- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
+- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
 
 ### Fixed
 
@@ -26,6 +30,11 @@ Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-re
 - A config hot reload cleared every route, FARP, admin API and Kubernetes routes included. It now replaces only the routes that came from config.
 - Heartbeat and deregister decode a path-escaped instance id, so `DELETE /_farp/v1/deregister/payments%2F7f9c` finds `payments/7f9c`.
 - A manifest the farp registry can't convert answers an error in place of panicking the request.
+
+### Security
+
+- `kube` 0.96 → 4.2.1 (RUSTSEC-2026-0600: the `openssl-tls` connector trusted OpenSSL's default CA store as well as the cluster CA; Octopus only enables `rustls-tls`, but 0.96 has no patched release). `k8s-openapi` moves to 0.28 and `schemars` to 1.x with it.
+- `url` 2.5.9 (RUSTSEC-2026-0592) and `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
 
 ## [0.5.0] - 2026-10-23
 

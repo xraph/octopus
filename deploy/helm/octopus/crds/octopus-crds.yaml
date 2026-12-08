@@ -6,7 +6,6 @@ metadata:
 spec:
   group: gateway.octopus.io
   names:
-    categories: []
     kind: OctopusGateway
     plural: octopusgateways
     shortNames:
@@ -14,8 +13,7 @@ spec:
     singular: octopusgateway
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for OctopusGatewaySpec via `CustomResource`
@@ -24,11 +22,15 @@ spec:
             description: 'Gateway-level configuration: a logical Octopus gateway instance.'
             properties:
               defaultAuthProvider:
-                description: Default auth provider applied to attached routes. Superseded by `defaultPolicy.authProvider`; retained for backward compatibility.
+                description: |-
+                  Default auth provider applied to attached routes. Superseded by
+                  `defaultPolicy.authProvider`; retained for backward compatibility.
                 nullable: true
                 type: string
               defaultPolicy:
-                description: Defaults inherited by every route attached to this gateway. An explicit value on a route always wins over the gateway default.
+                description: |-
+                  Defaults inherited by every route attached to this gateway. An explicit
+                  value on a route always wins over the gateway default.
                 nullable: true
                 properties:
                   authProvider:
@@ -36,7 +38,9 @@ spec:
                     nullable: true
                     type: string
                   cors:
-                    description: Default CORS policy. Also answers preflight (`OPTIONS`) for the gateway's hostnames even when no specific route matches.
+                    description: |-
+                      Default CORS policy. Also answers preflight (`OPTIONS`) for the gateway's
+                      hostnames even when no specific route matches.
                     nullable: true
                     properties:
                       allowCredentials:
@@ -95,7 +99,11 @@ spec:
                 type: object
               farpBinding:
                 default: false
-                description: 'When `true`, this gateway is the FARP federation surface: services discovered via FARP are served under this gateway''s hostnames and inherit its `defaultPolicy` (auth/rate-limit/timeout). One source of truth instead of also configuring `farp.gateway`.'
+                description: |-
+                  When `true`, this gateway is the FARP federation surface: services
+                  discovered via FARP are served under this gateway's hostnames and inherit
+                  its `defaultPolicy` (auth/rate-limit/timeout). One source of truth instead
+                  of also configuring `farp.gateway`.
                 type: boolean
               gatewayClassName:
                 description: The GatewayClass this gateway serves.
@@ -103,13 +111,19 @@ spec:
                 type: string
               hostnames:
                 default: []
-                description: 'Hostnames this virtual gateway owns (Gateway API syntax: exact `api.example.com` or wildcard `*.example.com`). A route whose host falls within this set attaches to this gateway and inherits its `defaultPolicy`. Empty means match any host (the implicit `default` gateway).'
+                description: |-
+                  Hostnames this virtual gateway owns (Gateway API syntax: exact
+                  `api.example.com` or wildcard `*.example.com`). A route whose host falls
+                  within this set attaches to this gateway and inherits its `defaultPolicy`.
+                  Empty means match any host (the implicit `default` gateway).
                 items:
                   type: string
                 type: array
               isolation:
                 default: shared
-                description: 'Isolation tier: `shared` (runs in the edge process) or `dedicated` (rendered to its own, directly-reachable Octopus deployment).'
+                description: |-
+                  Isolation tier: `shared` (runs in the edge process) or `dedicated`
+                  (rendered to its own, directly-reachable Octopus deployment).
                 enum:
                 - shared
                 - dedicated
@@ -179,7 +193,6 @@ metadata:
 spec:
   group: gateway.octopus.io
   names:
-    categories: []
     kind: OctopusRoute
     plural: octopusroutes
     shortNames:
@@ -187,8 +200,7 @@ spec:
     singular: octopusroute
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for OctopusRouteSpec via `CustomResource`
@@ -209,11 +221,17 @@ spec:
                 nullable: true
                 type: string
               convention:
-                description: Convention for deriving the backend from the request host (multi-tenant subdomain routing). When set, this route becomes a single wildcard route (`*.<baseDomain>`) whose upstream is derived per request from the host.
+                description: |-
+                  Convention for deriving the backend from the request host (multi-tenant
+                  subdomain routing). When set, this route becomes a single wildcard route
+                  (`*.<baseDomain>`) whose upstream is derived per request from the host.
                 nullable: true
                 properties:
                   backendStrategy:
-                    description: 'Backend load-balancing: `ServiceDNS` (default) routes to the cluster Service DNS name; `EndpointSlice` watches the Service''s EndpointSlices and balances across pod IPs directly.'
+                    description: |-
+                      Backend load-balancing: `ServiceDNS` (default) routes to the cluster
+                      Service DNS name; `EndpointSlice` watches the Service's EndpointSlices and
+                      balances across pod IPs directly.
                     nullable: true
                     type: string
                   baseDomain:
@@ -224,21 +242,34 @@ spec:
                     nullable: true
                     type: string
                   layout:
-                    description: 'Label roles for the tenant prefix, left to right. Recognized values: `service`, `namespace` (alias `tenant`), `ignore`. For example `["service","namespace"]` maps `orders.acme.platform.com` to Service `orders` in namespace `acme`.'
+                    description: |-
+                      Label roles for the tenant prefix, left to right. Recognized values:
+                      `service`, `namespace` (alias `tenant`), `ignore`. For example
+                      `["service","namespace"]` maps `orders.acme.platform.com` to Service
+                      `orders` in namespace `acme`.
                     items:
                       type: string
                     type: array
                   port:
                     description: Upstream port for the derived Service (default 80).
                     format: uint16
+                    maximum: 65535.0
                     minimum: 0.0
                     nullable: true
                     type: integer
                   routeRules:
                     default: []
-                    description: 'Path-split rules: after the host resolves to `{namespace, service}`, the first rule whose `pathPrefix` matches the request path overrides the service/port and may rewrite the path. This lets one wildcard tenant route send `<tenant>.<base>/api/*` to the tenant API and `<tenant>.<base>/*` to the tenant frontend — collapsing the per-tenant gateway hop. Evaluated in order; `/` matches everything, so place it last.'
+                    description: |-
+                      Path-split rules: after the host resolves to `{namespace, service}`, the
+                      first rule whose `pathPrefix` matches the request path overrides the
+                      service/port and may rewrite the path. This lets one wildcard tenant route
+                      send `<tenant>.<base>/api/*` to the tenant API and `<tenant>.<base>/*` to
+                      the tenant frontend — collapsing the per-tenant gateway hop. Evaluated in
+                      order; `/` matches everything, so place it last.
                     items:
-                      description: A path-prefix rule refining a convention-derived target (CRD form of [`octopus_router::ConventionRouteRule`]).
+                      description: |-
+                        A path-prefix rule refining a convention-derived target (CRD form of
+                        [`octopus_router::ConventionRouteRule`]).
                       properties:
                         addPrefix:
                           description: Prefix to prepend after stripping.
@@ -250,6 +281,7 @@ spec:
                         portOverride:
                           description: Override the upstream port.
                           format: uint16
+                          maximum: 65535.0
                           minimum: 0.0
                           nullable: true
                           type: integer
@@ -266,11 +298,16 @@ spec:
                       type: object
                     type: array
                   script:
-                    description: Optional inline Rhai script mapping `host` → `#{namespace, service[, port]}`, overriding the label `layout` when it returns a mapping (otherwise the layout is used). Receives the request `host` as a string variable.
+                    description: |-
+                      Optional inline Rhai script mapping `host` → `#{namespace, service[, port]}`,
+                      overriding the label `layout` when it returns a mapping (otherwise the
+                      layout is used). Receives the request `host` as a string variable.
                     nullable: true
                     type: string
                   scriptRef:
-                    description: Load the host-resolution Rhai script from a ConfigMap (ignored when an inline `script` is set). Cross-namespace refs require a `ReferenceGrant`.
+                    description: |-
+                      Load the host-resolution Rhai script from a ConfigMap (ignored when an
+                      inline `script` is set). Cross-namespace refs require a `ReferenceGrant`.
                     nullable: true
                     properties:
                       key:
@@ -307,7 +344,10 @@ spec:
                 description: Match path (supports `:param` and `*wildcard`).
                 type: string
               pathMode:
-                description: 'How the request path is forwarded to the upstream: `"strip"` (default) applies the strip/add-prefix rewrite; `"passthrough"` forwards the original path untouched.'
+                description: |-
+                  How the request path is forwarded to the upstream: `"strip"` (default)
+                  applies the strip/add-prefix rewrite; `"passthrough"` forwards the
+                  original path untouched.
                 nullable: true
                 type: string
               plugins:
@@ -356,7 +396,9 @@ spec:
                 nullable: true
                 type: boolean
               rewriteRedirects:
-                description: Rewrite `Location`/`Content-Location`/`Refresh` response headers so the client sees the gateway URL, not the upstream origin URL.
+                description: |-
+                  Rewrite `Location`/`Content-Location`/`Refresh` response headers so the
+                  client sees the gateway URL, not the upstream origin URL.
                 nullable: true
                 type: boolean
               scriptRef:
@@ -378,14 +420,19 @@ spec:
                 nullable: true
                 type: integer
               tlsVerify:
-                description: Verify the upstream TLS certificate (defaults to `true`). Set `false` for self-signed or internal-CA certs.
+                description: |-
+                  Verify the upstream TLS certificate (defaults to `true`). Set `false`
+                  for self-signed or internal-CA certs.
                 nullable: true
                 type: boolean
               upstream:
                 description: Target upstream cluster (an `OctopusUpstream` name or discovered service).
                 type: string
               upstreamOrigin:
-                description: External upstream origin, e.g. `https://api.example.com:443`. When set, the route reverse-proxies to this origin instead of the in-cluster `upstream`.
+                description: |-
+                  External upstream origin, e.g. `https://api.example.com:443`. When set,
+                  the route reverse-proxies to this origin instead of the in-cluster
+                  `upstream`.
                 nullable: true
                 type: string
             required:
@@ -451,7 +498,6 @@ metadata:
 spec:
   group: gateway.octopus.io
   names:
-    categories: []
     kind: OctopusUpstream
     plural: octopusupstreams
     shortNames:
@@ -459,8 +505,7 @@ spec:
     singular: octopusupstream
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for OctopusUpstreamSpec via `CustomResource`
@@ -484,6 +529,7 @@ spec:
                     port:
                       description: Port.
                       format: uint16
+                      maximum: 65535.0
                       minimum: 0.0
                       type: integer
                     weight:
@@ -557,7 +603,6 @@ metadata:
 spec:
   group: gateway.octopus.io
   names:
-    categories: []
     kind: OctopusPolicy
     plural: octopuspolicies
     shortNames:
@@ -565,14 +610,15 @@ spec:
     singular: octopuspolicy
   scope: Namespaced
   versions:
-  - additionalPrinterColumns: []
-    name: v1alpha1
+  - name: v1alpha1
     schema:
       openAPIV3Schema:
         description: Auto-generated derived type for OctopusPolicySpec via `CustomResource`
         properties:
           spec:
-            description: A GEP-713 policy attaching Octopus-specific behavior onto a target resource (typically a standard Gateway API `HTTPRoute`/`Gateway`).
+            description: |-
+              A GEP-713 policy attaching Octopus-specific behavior onto a target resource
+              (typically a standard Gateway API `HTTPRoute`/`Gateway`).
             properties:
               authProvider:
                 description: Auth provider to enforce on the target's routes.

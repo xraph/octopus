@@ -190,7 +190,7 @@ impl RouteReconciler {
         let Some(client) = self.client.get().cloned() else {
             return;
         };
-        let now = k8s_openapi::chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         let status = build_status(generation, outcome, &now);
         let (name, namespace) = (name.to_string(), namespace.to_string());
         let kind = std::any::type_name::<K>();
@@ -224,7 +224,7 @@ impl RouteReconciler {
         let Some(client) = self.client.get().cloned() else {
             return;
         };
-        let now = k8s_openapi::chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         let status = build_status(generation, outcome, &now);
         let name = name.to_string();
         let kind = std::any::type_name::<K>();
@@ -555,7 +555,7 @@ impl RouteReconciler {
         let Some(client) = self.client.get().cloned() else {
             return;
         };
-        let now = k8s_openapi::chrono::Utc::now().to_rfc3339();
+        let now = jiff::Timestamp::now().to_string();
         let conditions = build_gateway_conditions(generation, &now);
         let (name, namespace) = (name.to_string(), namespace.to_string());
         tokio::spawn(async move {
