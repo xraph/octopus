@@ -51,6 +51,7 @@ Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-re
 - A config hot reload cleared every route, FARP, admin API and Kubernetes routes included. It now replaces only the routes that came from config.
 - Heartbeat and deregister decode a path-escaped instance id, so `DELETE /_farp/v1/deregister/payments%2F7f9c` finds `payments/7f9c`.
 - A manifest the farp registry can't convert answers an error in place of panicking the request.
+- With the `validation` feature, the manifest JSON schema rejected what farp's Go `ServiceNode` serves: schema types such as `openapi` listed as capabilities, and the empty checksum of a manifest with no schemas. Capabilities are now any non-empty string and the checksum may be empty. The health endpoint must now be non-empty, as the built-in check already required.
 
 ### Security
 

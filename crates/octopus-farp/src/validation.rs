@@ -49,9 +49,9 @@ const MANIFEST_JSON_SCHEMA: &str = r##"{
       "type": "array",
       "items": {
         "type": "string",
-        "enum": ["rest", "grpc", "websocket", "sse", "graphql", "mqtt", "amqp", "rpc"]
+        "minLength": 1
       },
-      "description": "Supported protocols/capabilities"
+      "description": "Supported protocols/capabilities. Open-ended: farp's ServiceNode also lists the schema types it serves (openapi, asyncapi, ...)."
     },
     "endpoints": {
       "$ref": "#/definitions/schemaEndpoints"
@@ -63,8 +63,8 @@ const MANIFEST_JSON_SCHEMA: &str = r##"{
     },
     "checksum": {
       "type": "string",
-      "pattern": "^[a-f0-9]{64}$",
-      "description": "SHA256 checksum"
+      "pattern": "^([a-f0-9]{64})?$",
+      "description": "SHA256 checksum of the schema hashes; empty when the manifest lists no schemas"
     }
   },
   "definitions": {
@@ -145,7 +145,8 @@ const MANIFEST_JSON_SCHEMA: &str = r##"{
       "required": ["health"],
       "properties": {
         "health": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "metrics": {
           "type": "string"
@@ -277,6 +278,29 @@ mod tests {
     fn test_validator_creation() {
         let validator = ManifestValidator::new();
         assert!(validator.is_ok());
+    }
+
+    /// What farp 1.3.1's Go `ServiceNode` serves for a forge service: the
+    /// schema type as a capability, and an empty checksum when it lists no
+    /// schemas. Both have to validate.
+    #[test]
+    fn farp_go_manifest_shapes_validate() {
+        let validator = ManifestValidator::new().unwrap();
+
+        let mut with_schema = SchemaManifest::new("billing", "1.4.0", "billing-7f9c");
+        with_schema.version = "1.3.1".to_string();
+        with_schema.endpoints.health = "/_farp/health".to_string();
+        with_schema.capabilities = vec!["openapi".to_string()];
+        with_schema.add_openapi_http("http://127.0.0.1:18080/_farp/schemas/openapi");
+        with_schema.update_checksum().unwrap();
+        assert!(validator.validate(&with_schema).is_ok());
+
+        let mut bare = SchemaManifest::new("billing", "1.4.0", "billing-7f9c");
+        bare.version = "1.3.1".to_string();
+        bare.endpoints.health = "/_farp/health".to_string();
+        bare.update_checksum().unwrap();
+        assert!(bare.checksum.is_empty());
+        assert!(validator.validate(&bare).is_ok());
     }
 
     #[test]
