@@ -29,3 +29,12 @@ install-path = "CARGO_HOME"
 hosting = "github"
 # Whether to install an updater program
 install-updater = false
+
+# Build the Apple Silicon binary on the Intel macOS runner, cross-compiling to
+# aarch64-apple-darwin. dist's default runner for it, macos-14, has been
+# retired ("The configuration 'macos-14-arm64-us-default' is not supported"),
+# and the arm64 macOS runners that replace it often go unacquired for lack of
+# capacity, which cancels the job and with it the whole release. Switch this to
+# macos-15 for native builds once those runners are reliable again.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"
