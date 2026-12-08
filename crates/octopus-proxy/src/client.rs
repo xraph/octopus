@@ -120,6 +120,18 @@ impl HttpClient {
             *req.version_mut() = http::Version::HTTP_11;
         }
 
+        // HTTP/1.1 carries request trailers only in a chunked body, and hyper
+        // writes only the fields the `Trailer` header declares. A request that
+        // declares trailers therefore goes out chunked, even when its length
+        // is known, so they reach the upstream.
+        if req.headers().contains_key(http::header::TRAILER) {
+            req.headers_mut().remove(http::header::CONTENT_LENGTH);
+            req.headers_mut().insert(
+                http::header::TRANSFER_ENCODING,
+                http::HeaderValue::from_static("chunked"),
+            );
+        }
+
         let exchange = async {
             let mut req = req;
             let mut connections = 0;

@@ -50,6 +50,8 @@ pub struct Upstream {
     pub completed: Arc<AtomicUsize>,
     /// (bytes, fingerprint) of the last completed body.
     pub last: Arc<Mutex<Option<(u64, u64)>>>,
+    /// Trailers of the last request that sent any.
+    pub last_trailers: Arc<Mutex<Option<http::HeaderMap>>>,
 }
 
 impl Upstream {
@@ -64,6 +66,9 @@ impl Upstream {
     }
     pub fn last(&self) -> Option<(u64, u64)> {
         *self.last.lock().unwrap()
+    }
+    pub fn last_trailers(&self) -> Option<http::HeaderMap> {
+        self.last_trailers.lock().unwrap().clone()
     }
 }
 
@@ -133,6 +138,8 @@ async fn serve(
                 if let Some(data) = frame.data_ref() {
                     hasher.write(data);
                     bytes += data.len() as u64;
+                } else if let Some(trailers) = frame.trailers_ref() {
+                    *state.last_trailers.lock().unwrap() = Some(trailers.clone());
                 }
             }
             Err(_) => {

@@ -4,6 +4,14 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Changed
+
+- Request trailers are forwarded to the upstream. The `Trailer` header is no longer removed as hop-by-hop (it is end-to-end, RFC 9110 section 6.6.2); a request that declares trailers goes upstream chunked so hyper writes the declared fields, and is streamed rather than buffered whatever its size (so it is not retried). Undeclared trailers can't be carried over HTTP/1.1 and are dropped. HTTP/3 request trailers now come through the listener.
+
+### Fixed
+
+- An HTTP/3 request body dropped before its end could panic in h3-quinn, whose `stop_sending` unwraps a stream that a pending read has taken, and h3 can start such a read while still returning buffered data. The request then failed with `502` or no response. The body no longer calls `stop_sending`; dropping it drops quinn's receive stream, which sends `STOP_SENDING` for the unread data itself.
+
 ## [0.6.0] - 2026-12-08
 
 Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.

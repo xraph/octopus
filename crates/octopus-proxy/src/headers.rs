@@ -185,6 +185,10 @@ impl HeaderProcessor {
     }
 
     /// Remove hop-by-hop headers as per RFC 7230
+    ///
+    /// `Trailer` is not among them: it declares the trailer fields that follow
+    /// the body and is end-to-end (RFC 9110, section 6.6.2), so it is kept for
+    /// the trailers to be forwarded.
     fn remove_hop_by_hop_headers(&self, headers: &mut HeaderMap) {
         // Standard hop-by-hop headers
         const HOP_BY_HOP: &[&str] = &[
@@ -193,7 +197,6 @@ impl HeaderProcessor {
             "proxy-authenticate",
             "proxy-authorization",
             "te",
-            "trailer",
             "transfer-encoding",
             "upgrade",
         ];
@@ -424,6 +427,21 @@ mod tests {
         assert!(!headers.contains_key("connection"));
         assert!(!headers.contains_key("keep-alive"));
         assert!(headers.contains_key("content-type"));
+    }
+
+    /// `Trailer` names the trailer fields after the body and is end-to-end,
+    /// so it survives for the trailers to be forwarded; `TE` is hop-by-hop.
+    #[test]
+    fn trailer_header_is_end_to_end() {
+        let processor = HeaderProcessor::new(HeaderConfig::default());
+        let mut headers = HeaderMap::new();
+        headers.insert("trailer", HeaderValue::from_static("x-checksum"));
+        headers.insert("te", HeaderValue::from_static("trailers"));
+
+        processor.remove_hop_by_hop_headers(&mut headers);
+
+        assert_eq!(headers.get("trailer").unwrap(), "x-checksum");
+        assert!(!headers.contains_key("te"));
     }
 
     #[test]

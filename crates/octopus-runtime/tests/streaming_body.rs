@@ -240,3 +240,33 @@ async fn route_timeout_outlasts_gateway_request_timeout() {
     assert_eq!(status, 200, "{body}");
     gw.stop().await;
 }
+
+/// A chunked HTTP/1.1 request that declares and sends a trailer gets it to
+/// the upstream: the `Trailer` header is kept and the upstream request goes
+/// out chunked so hyper writes the declared field.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn declared_request_trailers_reach_the_upstream() {
+    let upstream = spawn_upstream().await;
+    let gw = Gateway::start(upstream.addr(), "", ROUTES).await;
+
+    let head = format!(
+        "POST /upload HTTP/1.1\r\nHost: {}\r\nTransfer-Encoding: chunked\r\nTrailer: x-checksum\r\n\r\n",
+        gw.addr
+    );
+    let body = b"10\r\nsixteen byte msg\r\n0\r\nx-checksum: c0ffee\r\n\r\n";
+    // Written and read on one connection kept open throughout: closing the
+    // write side would make the gateway see the client leave.
+    let mut conn = TcpStream::connect(gw.addr).await.unwrap();
+    conn.write_all(head.as_bytes()).await.unwrap();
+    conn.write_all(body).await.unwrap();
+    let mut buf = vec![0u8; 4096];
+    let n = tokio::time::timeout(Duration::from_secs(10), conn.read(&mut buf))
+        .await
+        .expect("gateway answered")
+        .unwrap();
+    let response = String::from_utf8_lossy(&buf[..n]);
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    let trailers = upstream.last_trailers().expect("upstream got the trailers");
+    assert_eq!(trailers.get("x-checksum").unwrap(), "c0ffee");
+    gw.stop().await;
+}
