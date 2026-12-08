@@ -26,7 +26,7 @@ const SCHEMA_RETRY_INITIAL: Duration = Duration::from_millis(250);
 const SCHEMA_RETRY_MAX: Duration = Duration::from_secs(15);
 /// How long the background retry keeps trying before it leaves the rest to
 /// heartbeats and re-registrations.
-const SCHEMA_RETRY_DEADLINE: Duration = Duration::from_secs(600);
+const SCHEMA_RETRY_DEADLINE: Duration = Duration::from_mins(10);
 
 /// Header that carries the FARP registration token, for clients whose
 /// `Authorization` header does not survive the trip (the Kubernetes API service
@@ -2317,7 +2317,7 @@ mod tests {
             .match_route("any", &Method::POST, "/billing/uploads")
             .unwrap()
             .route;
-        assert_eq!(upload.timeout, Some(std::time::Duration::from_secs(1800)));
+        assert_eq!(upload.timeout, Some(std::time::Duration::from_mins(30)));
         assert_eq!(upload.max_body_size, Some(5_368_709_120));
 
         let list = router

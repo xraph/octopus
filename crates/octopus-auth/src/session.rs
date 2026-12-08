@@ -119,7 +119,7 @@ impl SessionManager {
 
 impl Default for SessionManager {
     fn default() -> Self {
-        Self::new(Duration::from_secs(3600)) // 1 hour default
+        Self::new(Duration::from_hours(1)) // 1 hour default
     }
 }
 
@@ -130,7 +130,7 @@ mod tests {
 
     #[test]
     fn test_session_creation() {
-        let session = Session::new("session-123", "user-456", Duration::from_secs(3600));
+        let session = Session::new("session-123", "user-456", Duration::from_hours(1));
         assert_eq!(session.id, "session-123");
         assert_eq!(session.user_id, "user-456");
         assert!(!session.is_expired());
@@ -144,13 +144,13 @@ mod tests {
         assert!(session.is_expired());
 
         // Test extend
-        session.extend(Duration::from_secs(3600));
+        session.extend(Duration::from_hours(1));
         assert!(!session.is_expired());
     }
 
     #[test]
     fn test_session_manager() {
-        let manager = SessionManager::new(Duration::from_secs(3600));
+        let manager = SessionManager::new(Duration::from_hours(1));
         let session = manager.create_session("user-123");
 
         assert_eq!(manager.active_count(), 1);

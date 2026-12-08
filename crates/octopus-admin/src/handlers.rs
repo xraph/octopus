@@ -762,7 +762,7 @@ mod tests {
             .auth_provider(Some("jwt"))
             .strip_prefix("/api")
             .require_roles(&roles)
-            .rate_limit(100, Duration::from_secs(60))
+            .rate_limit(100, Duration::from_mins(1))
             .timeout(Some(Duration::from_secs(30)))
             .build()
             .unwrap();
