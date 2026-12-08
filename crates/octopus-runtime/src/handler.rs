@@ -30,14 +30,19 @@ pub type Body = Either<Full<Bytes>, Incoming>;
 
 /// Dispatch target for the QUIC listener.
 ///
-/// An HTTP/3 request body arrives already collected into `Full<Bytes>` (see
-/// `octopus_http3`), so it goes through the same generic `handle` as every
-/// other transport — routing, auth, rate limiting and proxying are identical.
+/// An HTTP/3 request body arrives as a stream read from QUIC (see
+/// `octopus_http3::RequestBody`), so it goes through the same generic `handle`
+/// as every other transport: routing, auth, rate limiting, body limits,
+/// streaming and proxying are identical.
 #[async_trait::async_trait]
 impl octopus_http3::H3Handler for RequestHandler {
     type Body = Body;
 
-    async fn handle(&self, req: Request<Full<Bytes>>) -> Result<Response<Self::Body>> {
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
         RequestHandler::handle(self, req).await
     }
 }

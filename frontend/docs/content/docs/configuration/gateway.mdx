@@ -59,7 +59,7 @@ Octopus streams request bodies to the upstream rather than holding them in memor
 of any size passes through with memory bounded by a few transport buffers. A body is
 **buffered** (read into memory first) when any of these holds, and **streamed** otherwise:
 
-- its length is known up front (a `Content-Length` header, or an HTTP/3 body) and is at most
+- its length is known up front (a `Content-Length` header) and is at most
   `request_buffer_size`, including empty bodies;
 - `stream_request_bodies` is `false`;
 - the request goes to an internal endpoint that reads the body (admin API, FARP registration);
