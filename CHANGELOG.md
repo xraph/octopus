@@ -2,19 +2,40 @@
 
 All notable changes to the Octopus API Gateway project will be documented in this file.
 
-## [Unreleased]
+## [0.6.0] - 2026-12-07
+
+Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.
+
+### Added
+
+- `octopus serve --config` watches the files it loaded and, every 5 seconds, applies changed `routes` and `upstreams` without a restart. Upstreams the new config drops are removed. Other sections still need a restart, and a `--config` directory is expanded once at startup.
+- `ServerBuilder::config_reload_interval` sets how often `config_paths` are polled.
+- `Router::remove_routes_by_origin`.
+- A push registration whose schemas can't be fetched yet is retried by the gateway itself, from 250ms backing off to 15s, for up to 10 minutes, as well as on each heartbeat. Clients that push once and never heartbeat, as forge does, get their routes as soon as the service answers.
+- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
+- `Route::max_body_size` and `RouteBuilder::max_body_size` hold a per-route body limit.
+
+### Changed
+
+- The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
+- The `farp` crate is now 1.3.2, whose `RouteDescriptor` carries `max_body_size`.
+- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
+- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
+- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
+- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
+
+### Fixed
+
+- FARP push registration with a manifest `version` newer than 1.1.x answered 500 `incompatible protocol version: manifest version 1.3.1, protocol version 1.1.0`, and forge retried it forever. Any `1.x.y` manifest is accepted now. Versions must be numeric `MAJOR.MINOR.PATCH`, with an optional pre-release or build suffix.
+- A config hot reload cleared every route, FARP, admin API and Kubernetes routes included. It now replaces only the routes that came from config.
+- Heartbeat and deregister decode a path-escaped instance id, so `DELETE /_farp/v1/deregister/payments%2F7f9c` finds `payments/7f9c`.
+- A manifest the farp registry can't convert answers an error in place of panicking the request.
+- With the `validation` feature, the manifest JSON schema rejected what farp's Go `ServiceNode` serves: schema types such as `openapi` listed as capabilities, and the empty checksum of a manifest with no schemas. Capabilities are now any non-empty string and the checksum may be empty. The health endpoint must now be non-empty, as the built-in check already required.
 
 ### Security
 
 - `kube` 0.96 → 4.2.1 (RUSTSEC-2026-0600: the `openssl-tls` connector trusted OpenSSL's default CA store as well as the cluster CA; Octopus only enables `rustls-tls`, but 0.96 has no patched release). `k8s-openapi` moves to 0.28 and `schemars` to 1.x with it.
 - `url` 2.5.9 (RUSTSEC-2026-0592) and `serde_json` 1.0.157 (RUSTSEC-2026-0649, RUSTSEC-2026-0650).
-
-### Changed
-
-- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
-- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
-- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
-- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
 
 ## [0.5.0] - 2026-10-23
 

@@ -195,6 +195,11 @@ impl RouteTrie {
         self.remove_where(&|r| r.origin == origin && r.id.as_deref() == Some(id))
     }
 
+    /// Remove every route that came from `origin`. Returns the number removed.
+    pub fn remove_by_origin(&mut self, origin: RouteOrigin) -> usize {
+        self.remove_where(&|r| r.origin == origin)
+    }
+
     /// Remove every route `doomed` selects. Returns the number removed.
     fn remove_where(&mut self, doomed: &dyn Fn(&Route) -> bool) -> usize {
         let removed = Self::remove_where_recursive(&mut self.root, doomed);

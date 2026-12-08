@@ -323,18 +323,30 @@ impl SchemaManifest {
     }
 }
 
-/// Check if a manifest version is compatible with the current protocol version
-fn is_compatible(manifest_version: &str) -> bool {
-    // For v1.x.x, only major version must match
-    let manifest_parts: Vec<&str> = manifest_version.split('.').collect();
-    let protocol_parts: Vec<&str> = PROTOCOL_VERSION.split('.').collect();
-
-    if manifest_parts.is_empty() || protocol_parts.is_empty() {
+/// Whether Octopus accepts a manifest with this protocol version.
+///
+/// Any `MAJOR.MINOR.PATCH` with the gateway's major is accepted, newer minors
+/// included: FARP only adds optional fields within a major, and services
+/// built on newer farp releases (forge sends 1.3.1) must still register.
+pub(crate) fn is_compatible(manifest_version: &str) -> bool {
+    // Tolerate a pre-release or build suffix (`1.3.1-rc.1`, `1.3.1+abc`).
+    let core = manifest_version
+        .trim()
+        .split(['-', '+'])
+        .next()
+        .unwrap_or_default();
+    let mut parts = core.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !(numeric(major) && numeric(minor) && numeric(patch)) {
         return false;
     }
-
-    // Major version must match
-    manifest_parts[0] == protocol_parts[0]
+    let protocol_major = PROTOCOL_VERSION.split('.').next().unwrap_or_default();
+    major.parse::<u64>().ok() == protocol_major.parse::<u64>().ok()
 }
 
 /// Validate a schema descriptor
@@ -649,11 +661,22 @@ mod tests {
 
     #[test]
     fn test_version_compatibility() {
-        assert!(is_compatible("1.0.0"));
-        assert!(is_compatible("1.0.1"));
-        assert!(is_compatible("1.1.0"));
-        assert!(!is_compatible("2.0.0"));
-        assert!(!is_compatible("0.9.0"));
+        for accepted in ["1.0.0", "1.0.1", "1.1.0", "1.3.1", "1.12.0", "1.3.1-rc.1"] {
+            assert!(is_compatible(accepted), "{accepted} should be accepted");
+        }
+        for rejected in [
+            "2.0.0", "0.9.0", "1", "1.3", "1.3.1.0", "1.x.0", "", "v1.3.1",
+        ] {
+            assert!(!is_compatible(rejected), "{rejected} should be rejected");
+        }
+    }
+
+    #[test]
+    fn newer_minor_manifest_validates() {
+        let mut manifest = SchemaManifest::new("billing", "1.4.0", "billing-1");
+        manifest.version = "1.3.1".to_string();
+        manifest.endpoints.health = "/_farp/health".to_string();
+        assert!(manifest.validate().is_ok());
     }
 
     #[test]

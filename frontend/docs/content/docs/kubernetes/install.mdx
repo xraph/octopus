@@ -65,13 +65,13 @@ kubectl apply -f deploy/kubernetes/octopus.yaml
 The gateway configuration lives in the `octopus-config` `ConfigMap` and is mounted at
 `/etc/octopus/config.yaml`. Edit it to add upstreams, routes, plugins, and auth.
 
-The manifest runs `ghcr.io/xraph/octopus:0.5.0`. Octopus publishes `0.5.0`, `0.5` and
+The manifest runs `ghcr.io/xraph/octopus:0.6.0`. Octopus publishes `0.6.0`, `0.6` and
 `sha-<7 hex>` tags and no `latest` (the old `latest` on ghcr is frozen at 0.4.1 and will not move
 again). To pin the image by digest instead of by tag, download the release asset and use the index
 digest it lists:
 
 ```bash
-gh release download v0.5.0 --repo xraph/octopus --pattern octopus-image-digests.json
+gh release download v0.6.0 --repo xraph/octopus --pattern octopus-image-digests.json
 jq -r '.index_digest' octopus-image-digests.json
 ```
 

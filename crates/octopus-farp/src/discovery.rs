@@ -536,27 +536,37 @@ impl DiscoveryWatcher {
         if let Ok(registration) = self.registry.get_service(service_name) {
             if registration.manifest.has_route_table() {
                 let route_gen = crate::route_generator::RouteGenerator::new();
-                let routes = route_gen
-                    .generate_from_route_table(&registration.manifest.route_table, service_name);
-                info!(
-                    service = %service_name,
-                    route_count = routes.len(),
-                    "Generated routes from route_table (v1.1.0)"
-                );
-                // Apply auth config from manifest to generated routes
+                // Apply auth config from manifest, and each entry's own
+                // per-route settings, to the generated routes
                 let auth_config = registration.manifest.auth_config.as_ref();
-                let builders = routes
+                let builders: Vec<_> = registration
+                    .manifest
+                    .route_table
                     .iter()
-                    .filter_map(|gen_route| {
-                        let method = crate::routes::http_method(&gen_route.method)?;
-                        let builder = crate::routes::service_route_builder(
-                            service_name,
-                            &gen_route.path,
-                            method,
-                        );
-                        Some(with_auth_config(builder, auth_config))
+                    .flat_map(|entry| {
+                        route_gen
+                            .generate_from_route_table(std::slice::from_ref(entry), service_name)
+                            .into_iter()
+                            .filter_map(move |gen_route| {
+                                let method = crate::routes::http_method(&gen_route.method)?;
+                                let builder = crate::routes::service_route_builder(
+                                    service_name,
+                                    &gen_route.path,
+                                    method,
+                                );
+                                Some(crate::routes::with_route_settings(
+                                    with_auth_config(builder, auth_config),
+                                    service_name,
+                                    entry,
+                                ))
+                            })
                     })
                     .collect();
+                info!(
+                    service = %service_name,
+                    route_count = builders.len(),
+                    "Generated routes from route_table (v1.1.0)"
+                );
 
                 let binding = self.binding.load();
                 crate::routes::replace_service_routes(

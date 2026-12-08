@@ -313,20 +313,16 @@ mod tests {
         operation_id: Option<&str>,
         public: bool,
     ) -> farp::types::RouteDescriptor {
-        farp::types::RouteDescriptor {
-            path: path.to_string(),
-            methods: methods.into_iter().map(String::from).collect(),
-            protocol: "rest".to_string(),
-            operation_id: operation_id.map(String::from),
-            timeout: None,
-            rate_limit: None,
-            cors: None,
-            middleware: Vec::new(),
-            cache: None,
-            metadata: None,
-            public,
-            deprecated: false,
-        }
+        // Built through serde so fields newer farp releases add take their
+        // defaults instead of breaking the literal.
+        serde_json::from_value(serde_json::json!({
+            "path": path,
+            "methods": methods,
+            "protocol": "rest",
+            "operation_id": operation_id,
+            "public": public,
+        }))
+        .expect("valid route descriptor")
     }
 
     #[test]

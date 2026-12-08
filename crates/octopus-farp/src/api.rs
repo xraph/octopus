@@ -17,7 +17,16 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tracing::{debug, info, warn};
+
+/// First wait before the gateway retries a registration's schemas on its own.
+const SCHEMA_RETRY_INITIAL: Duration = Duration::from_millis(250);
+/// Longest wait between two background schema retries.
+const SCHEMA_RETRY_MAX: Duration = Duration::from_secs(15);
+/// How long the background retry keeps trying before it leaves the rest to
+/// heartbeats and re-registrations.
+const SCHEMA_RETRY_DEADLINE: Duration = Duration::from_secs(600);
 
 /// Header that carries the FARP registration token, for clients whose
 /// `Authorization` header does not survive the trip (the Kubernetes API service
@@ -44,6 +53,15 @@ fn bearer_token(value: &str) -> Option<&str> {
     let (scheme, credential) = value.trim().split_once(' ')?;
     let credential = credential.trim();
     (scheme.eq_ignore_ascii_case("bearer") && !credential.is_empty()).then_some(credential)
+}
+
+/// A percent-decoded path segment. Clients path-escape instance ids (forge
+/// sends `payments%2F7f9c` for `payments/7f9c`), and registration stores the
+/// id from the JSON body as is.
+fn path_segment(raw: &str) -> String {
+    percent_encoding::percent_decode_str(raw)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 /// `http://host:port` for a pushed instance. The address may already carry the
@@ -132,6 +150,9 @@ pub struct FarpApiHandler {
     /// SHA-256 digest of the registration token. When set, every request other
     /// than GET and HEAD must present the token.
     registration_token: Option<TokenDigest>,
+    /// Instances with a background schema retry running, so a re-registration
+    /// doesn't start a second one.
+    schema_retries: Arc<dashmap::DashSet<String>>,
 }
 
 /// Registration request
@@ -269,6 +290,7 @@ impl FarpApiHandler {
             router: None,
             binding: crate::binding::new_binding_cell(),
             registration_token: None,
+            schema_retries: Arc::new(dashmap::DashSet::new()),
         }
     }
 
@@ -287,6 +309,7 @@ impl FarpApiHandler {
             router: None,
             binding: crate::binding::new_binding_cell(),
             registration_token: None,
+            schema_retries: Arc::new(dashmap::DashSet::new()),
         }
     }
 
@@ -413,12 +436,12 @@ impl FarpApiHandler {
 
             // FARP v1 push protocol endpoints (per spec section 17.4)
             (Method::PUT, p) if p.starts_with("/farp/heartbeat/") => {
-                let instance_id = p.trim_start_matches("/farp/heartbeat/");
-                self.heartbeat(instance_id, req).await
+                let instance_id = path_segment(p.trim_start_matches("/farp/heartbeat/"));
+                self.heartbeat(&instance_id, req).await
             }
             (Method::DELETE, p) if p.starts_with("/farp/deregister/") => {
-                let instance_id = p.trim_start_matches("/farp/deregister/");
-                self.deregister_by_id(instance_id).await
+                let instance_id = path_segment(p.trim_start_matches("/farp/deregister/"));
+                self.deregister_by_id(&instance_id).await
             }
 
             // Federated schema endpoints (under /farp/ prefix)
@@ -581,6 +604,9 @@ impl FarpApiHandler {
                 if let Some(mut reg) = self.registry.services_mut().get_mut(&service_name) {
                     reg.schema_retry_pending = true;
                 }
+                // Not every client heartbeats (forge pushes once and stops on
+                // a 2xx), so the gateway retries on its own as well.
+                self.spawn_schema_retry(&instance.id);
             }
 
             // Trigger federation to merge all registered schemas
@@ -754,10 +780,14 @@ impl FarpApiHandler {
                     let Some(method) = crate::routes::http_method(method_str) else {
                         continue;
                     };
-                    builders.push(crate::routes::service_route_builder(
+                    builders.push(crate::routes::with_route_settings(
+                        crate::routes::service_route_builder(
+                            service_name,
+                            &route_desc.path,
+                            method,
+                        ),
                         service_name,
-                        &route_desc.path,
-                        method,
+                        route_desc,
                     ));
                 }
             }
@@ -882,6 +912,52 @@ impl FarpApiHandler {
             warn!(service = %service_name, error = %e, "Federation failed after schema retry");
         }
         info!(service = %service_name, instance_id = %instance_id, "Schema retry succeeded; FARP routes refreshed");
+    }
+
+    /// Retry a pending registration's schemas in the background, backing off
+    /// from [`SCHEMA_RETRY_INITIAL`] to [`SCHEMA_RETRY_MAX`], until they
+    /// arrive, the instance is deregistered or replaced, or
+    /// [`SCHEMA_RETRY_DEADLINE`] passes. One task per instance.
+    fn spawn_schema_retry(&self, instance_id: &str) {
+        if !self.schema_retries.insert(instance_id.to_string()) {
+            return;
+        }
+        let handler = self.clone();
+        let instance_id = instance_id.to_string();
+        tokio::spawn(async move {
+            let started = tokio::time::Instant::now();
+            let mut delay = SCHEMA_RETRY_INITIAL;
+            while started.elapsed() < SCHEMA_RETRY_DEADLINE {
+                tokio::time::sleep(delay).await;
+                if !handler.schema_retry_pending(&instance_id) {
+                    break;
+                }
+                handler.retry_pending_schemas(&instance_id).await;
+                if !handler.schema_retry_pending(&instance_id) {
+                    break;
+                }
+                delay = (delay * 2).min(SCHEMA_RETRY_MAX);
+            }
+            handler.schema_retries.remove(&instance_id);
+            if !handler.schema_retry_pending(&instance_id) {
+                return;
+            }
+            if started.elapsed() < SCHEMA_RETRY_DEADLINE {
+                // A re-registration landed after this task decided to stop and
+                // found it still in the set, so it started no task of its own.
+                handler.spawn_schema_retry(&instance_id);
+            } else {
+                warn!(instance_id = %instance_id, "Schemas still unavailable; waiting for a heartbeat or re-registration");
+            }
+        });
+    }
+
+    /// Whether `instance_id` is registered and still waiting for its schemas.
+    fn schema_retry_pending(&self, instance_id: &str) -> bool {
+        self.registry
+            .services_mut()
+            .iter()
+            .any(|entry| entry.manifest.instance_id == instance_id && entry.schema_retry_pending)
     }
 
     /// Get the `routes_checksum` and schema count for an instance.
@@ -2205,6 +2281,53 @@ mod tests {
         }
     }
 
+    /// A route-table entry's `timeout` and `max_body_size` land on that route
+    /// only; its neighbour keeps the gateway defaults.
+    #[tokio::test]
+    async fn route_table_limits_apply_per_route() {
+        let router = Arc::new(Router::new());
+        let handler =
+            FarpApiHandler::new(Arc::new(SchemaRegistry::new())).with_router(Arc::clone(&router));
+        let mut manifest = billing_manifest();
+        manifest.version = "1.3.1".to_string();
+        manifest.set_route_table(
+            serde_json::from_value(serde_json::json!([
+                {"path": "/invoices", "methods": ["GET"], "protocol": "rest"},
+                {"path": "/uploads", "methods": ["POST"], "protocol": "rest",
+                 "timeout": "30m0s", "max_body_size": 5_368_709_120_u64}
+            ]))
+            .unwrap(),
+        );
+        let body = serde_json::json!({
+            "instance": {"id": "billing-1", "service_name": "billing",
+                         "address": "127.0.0.1", "port": 1},
+            "manifest": manifest,
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/farp/register")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        assert_eq!(
+            handler.handle(req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+
+        let upload = router
+            .match_route("any", &Method::POST, "/billing/uploads")
+            .unwrap()
+            .route;
+        assert_eq!(upload.timeout, Some(std::time::Duration::from_secs(1800)));
+        assert_eq!(upload.max_body_size, Some(5_368_709_120));
+
+        let list = router
+            .match_route("any", &Method::GET, "/billing/invoices")
+            .unwrap()
+            .route;
+        assert_eq!(list.timeout, None);
+        assert_eq!(list.max_body_size, None);
+    }
+
     #[tokio::test]
     async fn deregister_removes_service_routes_and_upstream() {
         let router = Arc::new(Router::new());
@@ -2223,6 +2346,46 @@ mod tests {
             .match_route("a.dev", &Method::GET, "/billing/invoices")
             .is_err());
         assert!(router.routes_by_id("farp:billing").is_empty());
+        assert!(router.get_upstream("billing").is_none());
+    }
+
+    /// forge path-escapes the instance id on deregister and heartbeat.
+    #[tokio::test]
+    async fn escaped_instance_id_heartbeats_and_deregisters() {
+        let router = Arc::new(Router::new());
+        let handler = bound_handler(&router);
+        let body = serde_json::json!({
+            "instance": {
+                "id": "billing/7f9c replica-2",
+                "service_name": "billing",
+                "address": "127.0.0.1",
+                "port": 1
+            },
+            "manifest": billing_manifest(),
+        });
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri("/farp/register")
+            .body(Full::new(Bytes::from(body.to_string())))
+            .unwrap();
+        assert_eq!(
+            handler.handle(req).await.unwrap().status(),
+            StatusCode::CREATED
+        );
+
+        let req = Request::builder()
+            .method(Method::PUT)
+            .uri("/farp/heartbeat/billing%2F7f9c%20replica-2")
+            .body(Full::new(Bytes::from(r#"{"status":"healthy"}"#)))
+            .unwrap();
+        assert_eq!(handler.handle(req).await.unwrap().status(), StatusCode::OK);
+
+        let req = Request::builder()
+            .method(Method::DELETE)
+            .uri("/farp/deregister/billing%2F7f9c%20replica-2")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        assert_eq!(handler.handle(req).await.unwrap().status(), StatusCode::OK);
         assert!(router.get_upstream("billing").is_none());
     }
 
@@ -2298,20 +2461,9 @@ mod tests {
             .unwrap()
     }
 
-    // With the `validation` feature the empty manifest (no checksum) is
-    // rejected, as it was before the metadata fallback existed.
-    #[cfg(feature = "validation")]
-    #[tokio::test(start_paused = true)]
-    async fn push_without_manifest_or_openapi_path_is_rejected_with_validation() {
-        let registry = Arc::new(SchemaRegistry::new());
-        let handler = FarpApiHandler::new(Arc::clone(&registry));
-        assert!(handler.handle(push_without_openapi_path()).await.is_err());
-        assert!(registry.get_service("web").is_err());
-    }
-
-    // Without it the empty manifest registers and no schema is invented from
-    // metadata that has no OpenAPI path.
-    #[cfg(not(feature = "validation"))]
+    // The empty manifest registers, with or without the `validation`
+    // feature, and no schema is invented from metadata that has no OpenAPI
+    // path.
     #[tokio::test(start_paused = true)]
     async fn push_without_manifest_or_openapi_path_registers_the_empty_manifest() {
         let registry = Arc::new(SchemaRegistry::new());
