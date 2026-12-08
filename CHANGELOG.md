@@ -10,7 +10,7 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ### Fixed
 
-- An HTTP/3 request body dropped while a read on it was in flight (a timeout, or an answer before the body was read) panicked in h3-quinn, which takes the QUIC stream into its read future while a read is pending. The body now stops the stream itself only when no read is in flight; otherwise dropping the read stops it.
+- An HTTP/3 request body dropped before its end could panic in h3-quinn, whose `stop_sending` unwraps a stream that a pending read has taken, and h3 can start such a read while still returning buffered data. The request then failed with `502` or no response. The body no longer calls `stop_sending`; dropping it drops quinn's receive stream, which sends `STOP_SENDING` for the unread data itself.
 
 ## [0.6.0] - 2026-12-08
 

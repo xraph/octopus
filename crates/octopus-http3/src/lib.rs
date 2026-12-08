@@ -60,9 +60,15 @@ impl std::error::Error for RequestBodyError {}
 /// With a `Content-Length` header the body reports that exact size, and a
 /// body that turns out longer or shorter is an error (RFC 9114, section
 /// 4.1.2). Trailers the client sends after the body come through as a final
-/// trailers frame. A body dropped before its end tells the client to stop
-/// sending (`H3_NO_ERROR`), as when the gateway answers `413` without reading
-/// it.
+/// trailers frame.
+///
+/// A body dropped before its end (the gateway answered `413` without reading
+/// it, or gave up) tells the client to stop sending: dropping the h3-quinn
+/// receive stream drops quinn's `RecvStream`, which sends `STOP_SENDING` for
+/// unread data (code 0, which RFC 9114 has peers treat as `H3_NO_ERROR`).
+/// The body does not call `stop_sending` itself: h3 can start a QUIC read
+/// while still returning buffered data, and h3-quinn (0.0.10) panics if
+/// `stop_sending` is called while that read holds the stream.
 pub struct RequestBody<R>
 where
     R: h3::quic::RecvStream,
@@ -73,8 +79,6 @@ where
     /// The DATA frames have ended; only trailers (if any) remain.
     data_done: bool,
     done: bool,
-    /// A read is in flight on the stream (the last poll returned `Pending`).
-    read_pending: bool,
 }
 
 impl<R> RequestBody<R>
@@ -88,7 +92,6 @@ where
             received: 0,
             data_done: false,
             done: false,
-            read_pending: false,
         }
     }
 
@@ -131,9 +134,7 @@ where
                 return Poll::Ready(None);
             }
             if this.data_done {
-                let polled = this.stream.poll_recv_trailers(cx);
-                this.read_pending = polled.is_pending();
-                return match polled {
+                return match this.stream.poll_recv_trailers(cx) {
                     Poll::Pending => Poll::Pending,
                     Poll::Ready(Err(e)) => this.fail(format!("trailers read failed: {e}")),
                     Poll::Ready(Ok(trailers)) => {
@@ -142,9 +143,7 @@ where
                     }
                 };
             }
-            let polled = this.stream.poll_recv_data(cx);
-            this.read_pending = polled.is_pending();
-            match polled {
+            match this.stream.poll_recv_data(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(e)) => return this.fail(format!("read failed: {e}")),
                 Poll::Ready(Ok(None)) => {
@@ -189,24 +188,6 @@ where
             }
             Some(_) => http_body::SizeHint::with_exact(0),
             None => http_body::SizeHint::default(),
-        }
-    }
-}
-
-impl<R> Drop for RequestBody<R>
-where
-    R: h3::quic::RecvStream,
-{
-    fn drop(&mut self) {
-        // While a read is in flight, h3-quinn (0.0.10) holds the QUIC stream
-        // inside its read future and `stop_sending` would panic on the missing
-        // stream. Dropping that future drops quinn's `RecvStream`, which stops
-        // the stream itself (code 0, which RFC 9114 has peers treat as
-        // H3_NO_ERROR).
-        if !self.done && !self.read_pending {
-            // The rest of the body is not needed (the request was answered
-            // without it, or abandoned): let the client stop sending it.
-            self.stream.stop_sending(h3::error::Code::H3_NO_ERROR);
         }
     }
 }

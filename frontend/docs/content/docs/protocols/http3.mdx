@@ -99,7 +99,7 @@ the upstream when it is large or of unknown length (see
 before anything is read, and a body that turns out longer or shorter than its `Content-Length` is
 malformed (RFC 9114, section 4.1.2) and fails the request. A `Content-Length` that is not a number
 is answered `400`. When the gateway answers without reading the whole body, for example `413`, it
-tells the client to stop sending (`STOP_SENDING` with `H3_NO_ERROR`).
+tells the client to stop sending (`STOP_SENDING`).
 
 Request trailers (a HEADERS frame after the body) are forwarded like those of any other request; see
 [Request trailers](/docs/configuration/gateway#request-trailers).
