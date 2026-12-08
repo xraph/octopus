@@ -4,6 +4,10 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-08
+
+0.6.0 was tagged but never published: its Apple Silicon macOS build could not get a runner, so the release published nothing. 0.6.1 carries everything listed under 0.6.0, plus the changes below.
+
 ### Changed
 
 - `kube` 4.2 → 5.3 and `k8s-openapi` 0.28 → 0.29. The minimum supported Rust version is now 1.95, which `kube` 5.1 and later require, and the image builds on `rust:1.95`. (`kube` 5.0 still built on 1.89 but lacks the RUSTSEC-2026-0600 fix, first in 5.2.)
@@ -12,6 +16,7 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ### Fixed
 
+- The release build for `aarch64-apple-darwin` runs on the Intel macOS runner (`macos-15-intel`) and cross-compiles. dist's default runner for it, `macos-14`, has been retired, and the arm64 macOS runners that replace it were going unacquired for lack of capacity; either way the job was cancelled and the release published nothing.
 - An HTTP/3 request body dropped before its end could panic in h3-quinn, whose `stop_sending` unwraps a stream that a pending read has taken, and h3 can start such a read while still returning buffered data. The request then failed with `502` or no response. The body no longer calls `stop_sending`; dropping it drops quinn's receive stream, which sends `STOP_SENDING` for the unread data itself.
 
 ## [0.6.0] - 2026-12-08
