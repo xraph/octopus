@@ -186,6 +186,20 @@ impl HttpClient {
         req: Request<Body>,
         upstream: &UpstreamInstance,
     ) -> Result<Response<Incoming>> {
+        self.send_h2_body(req.map(full_body), upstream).await
+    }
+
+    /// Send a request with any body over a pooled HTTP/2 connection (gRPC).
+    ///
+    /// The body is sent as the connection polls it, so a streamed body (a
+    /// client-streaming or bidirectional RPC) goes out message by message
+    /// while the response streams back. Returns once the response head
+    /// arrives, bounded by the client's timeout.
+    pub async fn send_h2_body(
+        &self,
+        req: Request<UpstreamBody>,
+        upstream: &UpstreamInstance,
+    ) -> Result<Response<Incoming>> {
         trace!(
             upstream = %upstream.id,
             method = %req.method(),

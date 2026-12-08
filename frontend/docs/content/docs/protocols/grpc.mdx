@@ -46,20 +46,24 @@ default 30-second timeout applies. On timeout the gateway returns gRPC
 <Step>
 **Send over HTTP/2.** The request is sent to the upstream over a pooled, multiplexed
 HTTP/2 connection. The **upstream connection is plaintext HTTP/2 (h2c)** — the gateway
-opens a TCP connection and performs an HTTP/2 handshake directly. The upstream response
-body is streamed back to the client.
+opens a TCP connection and performs an HTTP/2 handshake directly. Both bodies stream: the
+client's messages go to the upstream as they arrive, and the upstream's come back as they
+are sent, so unary, server-streaming, client-streaming and bidirectional RPCs all work.
 </Step>
 </Steps>
 
 If the upstream cannot be reached, the gateway returns gRPC `UNAVAILABLE`.
 
-<Callout type="warn">
-  The request body is **collected (buffered) in full** before being sent to the upstream.
-  This works for unary RPCs and is fine for server-streaming responses (the response is
-  streamed back), but it means **client-streaming and bidirectional-streaming RPCs are
-  not truly streamed** — the client's stream is buffered before forwarding. The handler
-  code documents this as the known limitation of the current implementation.
-</Callout>
+### Message size limit
+
+`gateway.max_body_size` (or the route's own `max_body_size`) bounds **each gRPC message**,
+not the whole request stream, as gRPC servers do, so a long-lived stream is never cut off by
+its total. The gateway reads each message's length prefix as it passes. A message that
+declares more than the limit gets gRPC `RESOURCE_EXHAUSTED` when that happens before the
+upstream has answered, or ends the stream when it happens later in a bidirectional call.
+`application/grpc-web-text` is base64-encoded and can't be framed in flight, so its limit
+applies to the request's total instead. A client that breaks off its request stream before
+the upstream answers gets `CANCELLED`.
 
 ## Example route
 
