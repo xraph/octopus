@@ -164,6 +164,11 @@
           "description": "Stream request bodies larger than request_buffer_size, or of unknown length, to the upstream instead of buffering them. Streamed bodies are sent once, without retry. false buffers every body.",
           "default": true
         },
+        "stream_response_bodies": {
+          "type": "boolean",
+          "description": "Stream upstream response bodies to the client instead of buffering them, unless a middleware needs the body (compressing, caching or rewriting it). false buffers every response body.",
+          "default": true
+        },
         "max_connections_per_upstream": {
           "type": "integer",
           "description": "Most HTTP/1.1 connections open to one upstream instance at a time, in use or kept for reuse. A request that finds them all busy waits for one, bounded by its timeout.",

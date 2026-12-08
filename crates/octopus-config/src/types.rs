@@ -173,6 +173,16 @@ pub struct GatewayConfig {
     #[serde(default = "default_request_buffer_size")]
     pub request_buffer_size: usize,
 
+    /// Stream upstream response bodies to the client instead of buffering them.
+    ///
+    /// When `true` (the default), a proxied response's body is forwarded as it
+    /// arrives with bounded memory, unless a middleware in the chain needs it
+    /// (compressing a compressible response, caching it, rewriting it). Set to
+    /// `false` to read every response body into memory first, as earlier
+    /// releases did.
+    #[serde(default = "default_true")]
+    pub stream_response_bodies: bool,
+
     /// Most HTTP/1.1 connections open to one upstream instance at a time,
     /// counting those in use and those kept for reuse. A request that finds
     /// them all busy waits for one (bounded by its timeout). Default: 128.

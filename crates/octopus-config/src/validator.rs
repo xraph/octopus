@@ -355,6 +355,7 @@ mod tests {
                 pre_stop_delay: Duration::from_secs(5),
                 max_body_size: 1024 * 1024,
                 stream_request_bodies: true,
+                stream_response_bodies: true,
                 request_buffer_size: 1024 * 1024,
                 max_connections_per_upstream: 128,
                 request_limits: crate::types::RequestLimitsConfig::default(),

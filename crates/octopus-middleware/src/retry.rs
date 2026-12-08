@@ -134,6 +134,15 @@ impl Middleware for Retry {
         self.is_method_retryable(&parts.method)
     }
 
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Non-retryable methods pass through immediately
         if !self.is_method_retryable(req.method()) {

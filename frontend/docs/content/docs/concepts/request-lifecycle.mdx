@@ -175,6 +175,12 @@ body too large to buffer, or of unknown length, was set aside before the
 middleware chain (which saw an empty body) and is streamed to the upstream here,
 once, without retry. Each attempt is bounded by the route's `timeout`, or
 `gateway.request_timeout`. See [Request bodies](/docs/configuration/gateway#request-bodies).
+
+When the upstream's response head arrives, its body is streamed to the client
+unless a middleware in the chain needs it (compression of a compressible
+response, for one); the response then runs back through the chain with an empty
+placeholder body, and the upstream's body follows. See
+[Response bodies](/docs/configuration/gateway#response-bodies).
 </Step>
 
 </Steps>

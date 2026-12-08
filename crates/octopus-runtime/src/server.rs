@@ -718,6 +718,13 @@ impl Server {
             request_buffer_size = self.config.gateway.request_buffer_size,
             "Request body streaming configured"
         );
+        // Response body streaming: upstream bodies go to the client as they
+        // arrive unless a middleware needs them (compression, caching, ...).
+        handler.set_response_streaming(self.config.gateway.stream_response_bodies);
+        tracing::info!(
+            stream_response_bodies = self.config.gateway.stream_response_bodies,
+            "Response body streaming configured"
+        );
 
         // Share the operator's virtual gateway index so the handler can resolve a
         // request's gateway by host (e.g. gateway-level CORS preflight).
@@ -1681,6 +1688,7 @@ mod tests {
                 pre_stop_delay: Duration::from_secs(5),
                 max_body_size: 10 * 1024 * 1024,
                 stream_request_bodies: true,
+                stream_response_bodies: true,
                 request_buffer_size: 1024 * 1024,
                 max_connections_per_upstream: 128,
                 request_limits: Default::default(),

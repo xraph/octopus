@@ -20,6 +20,7 @@ gateway:
   max_body_size: 10485760
   stream_request_bodies: true
   request_buffer_size: 1048576
+  stream_response_bodies: true
   max_connections_per_upstream: 128
   internal_route_prefix: "__"
   enforce_sni_check: true
@@ -37,6 +38,7 @@ gateway:
 | `max_body_size` | integer (bytes) | `10485760` (10 MiB) | Maximum request body size, enforced whether the body is buffered or streamed. A `Content-Length` over the limit gets `413` before anything is forwarded; a body without one is counted as it streams. `gateway.request_limits.max_body_size` overrides it. Must be greater than zero. See [Request bodies](#request-bodies). |
 | `stream_request_bodies` | boolean | `true` | Stream request bodies larger than `request_buffer_size`, or of unknown length, to the upstream instead of reading them into memory. `false` buffers every body, as earlier releases did. |
 | `request_buffer_size` | integer (bytes) | `1048576` (1 MiB) | Largest body of known length that is buffered rather than streamed. Buffered bodies can be retried; streamed ones are sent once. |
+| `stream_response_bodies` | boolean | `true` | Stream upstream response bodies to the client instead of reading them into memory, unless a middleware needs the body. `false` buffers every response, as earlier releases did. See [Response bodies](#response-bodies). |
 | `max_connections_per_upstream` | integer | `128` | Most HTTP/1.1 connections open to one upstream instance at a time, whether in use or kept for reuse. A request that finds them all busy waits for one, up to its timeout (`request_timeout` or the route's `timeout`); a long download or upload holds its connection for its whole transfer. Must be greater than zero. |
 | `tls` | object | none | TLS listener configuration. See [TLS](/docs/configuration/tls). |
 | `compression` | object | enabled | Response compression. See [below](#compression). |
@@ -118,6 +120,41 @@ routes:
     methods: [POST, PUT]
     timeout: 30m              # long uploads on this route only
 ```
+
+## Response bodies
+
+Octopus streams upstream response bodies to the client as they arrive, so a download of any size
+passes through with memory bounded by a few transport buffers. It decides once the upstream's
+status and headers are in. A response body is **buffered** (read into memory first) when either
+holds, and **streamed** otherwise:
+
+- `stream_response_bodies` is `false`;
+- a middleware in the chain needs the body. In the default chain that is
+  [compression](#compression), for a successful response that is not already encoded, has a
+  compressible `Content-Type` (`text/*`, JSON, XML, JavaScript) or none, and goes to a client
+  whose `Accept-Encoding` names one of the configured algorithms. When you build the chain
+  yourself: caching (responses it will store), deduplication (requests with an idempotency key)
+  and response body transforms (JSON responses). Custom middleware buffers unless it opts out
+  (see [Middleware](/docs/configuration/middleware#request-bodies)).
+
+<Callout type="warn" title="Large text downloads are compressed in memory">
+  A large JSON or CSV export to a client that accepts gzip is buffered so it can be compressed.
+  To stream it, have the upstream send it already encoded (`Content-Encoding`) or with a
+  non-compressible `Content-Type`, or turn [compression](#compression) off.
+</Callout>
+
+A streamed response still runs back through the middleware chain, which can change its status and
+headers. What changes once a body streams:
+
+| | Buffered response | Streamed response |
+| --- | --- | --- |
+| Upstream fails mid-body | `502` | The client's response is cut off; its status and headers have already been sent. |
+| Retried attempts | Each attempt's body is read | A retried attempt's body is dropped unread |
+| `request_timeout` / route `timeout` | Covers the response head | Covers the response head; the body transfer is not bounded |
+| Latency in metrics and the activity log | Until the body is read | Until the response head arrives |
+| Circuit breaker | Records the attempt when the head arrives | Same |
+
+HTTP/3 responses already reached the client frame by frame; they now stream from the upstream too.
 
 ## Probes
 
