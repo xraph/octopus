@@ -4,10 +4,20 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-08
+
+Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.
+
 Request bodies now stream to the upstream instead of being read into memory first, so an upload of any size passes through the gateway with bounded memory. A 5 GiB `max_body_size` no longer needs a gateway with 5 GiB of memory to spare. A 512 MiB upload through the gateway now grows the heap by about 3 MiB, where buffering it took about 1 GiB. Response bodies stream to the client the same way: a 512 MiB download grows the heap by about 3 MiB, where buffering it took about 1.3 GiB.
 
 ### Added
 
+- `octopus serve --config` watches the files it loaded and, every 5 seconds, applies changed `routes` and `upstreams` without a restart. Upstreams the new config drops are removed. Other sections still need a restart, and a `--config` directory is expanded once at startup.
+- `ServerBuilder::config_reload_interval` sets how often `config_paths` are polled.
+- `Router::remove_routes_by_origin`.
+- A push registration whose schemas can't be fetched yet is retried by the gateway itself, from 250ms backing off to 15s, for up to 10 minutes, as well as on each heartbeat. Clients that push once and never heartbeat, as forge does, get their routes as soon as the service answers.
+- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
+- `Route::max_body_size` and `RouteBuilder::max_body_size` hold a per-route body limit.
 - `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
 - `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
 - `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
@@ -21,6 +31,12 @@ Request bodies now stream to the upstream instead of being read into memory firs
 
 ### Changed
 
+- The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
+- The `farp` crate is now 1.3.2, whose `RouteDescriptor` carries `max_body_size`.
+- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
+- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
+- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
+- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
 - Retries apply only to buffered bodies. A request whose body was streamed (larger than `request_buffer_size`, or of unknown length) is sent once, with no retry. Requests with no body or a small one retry as before. Bodies between 1 MiB and `max_body_size` used to be retried and no longer are, unless you raise `request_buffer_size` or set `buffer_request_body` on the route.
 - `max_body_size` is enforced on streamed bodies too. A `Content-Length` over the limit still gets `413` before anything is forwarded. A streamed body without one is counted as it passes, and when it crosses the limit the upstream request is aborted and the client gets `413`.
 - A client that breaks off a streamed upload gets `400`, and the failure no longer counts against the upstream's circuit breaker.
@@ -36,40 +52,15 @@ Request bodies now stream to the upstream instead of being read into memory firs
 
 ### Fixed
 
-- HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
-- The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
-- A request that arrived over HTTP/3 was forwarded to the upstream marked as HTTP/3, which hyper's HTTP/1.1 client rejects with a panic in the connection task, so every HTTP/3 request to an HTTP/1.1 upstream failed with `502`. Upstream requests now always go out as HTTP/1.1 (HTTP/1.0 is kept).
-- The admin API and the SSE and gRPC proxies read request bodies without any limit. They bypassed the request limits entirely (URI length and header size as well as `max_body_size`), so a large or endless body on one of them was read into memory whole. They now apply the same checks as every other request. The admin API and SSE read the body only up to `max_body_size`, or the route's own limit, answering `413` beyond it, and an oversize SSE body no longer reaches the upstream. gRPC streams its body with a per-message limit (see Changed).
-
-## [0.6.0] - 2026-12-07
-
-Services on farp 1.3.x (forge `extensions/discovery` 1.15 and later) can push-register again, their routes follow them across restarts without heartbeats, and `octopus serve` picks up edits to its config file.
-
-### Added
-
-- `octopus serve --config` watches the files it loaded and, every 5 seconds, applies changed `routes` and `upstreams` without a restart. Upstreams the new config drops are removed. Other sections still need a restart, and a `--config` directory is expanded once at startup.
-- `ServerBuilder::config_reload_interval` sets how often `config_paths` are polled.
-- `Router::remove_routes_by_origin`.
-- A push registration whose schemas can't be fetched yet is retried by the gateway itself, from 250ms backing off to 15s, for up to 10 minutes, as well as on each heartbeat. Clients that push once and never heartbeat, as forge does, get their routes as soon as the service answers.
-- FARP route-table entries set their own route limits. `timeout` (a Go duration such as `30m0s`) becomes the route's timeout, `max_body_size` (bytes, 0 or absent = gateway default) its body limit, `rate_limit.requests_per_second` a per-route rate limit, and `cors` its CORS override. A neighbouring route without them keeps the gateway defaults. The other descriptor fields (`rate_limit` burst, strategy, key, status code and headers, `cors.exposed_headers`, `middleware`, `cache`, `metadata`, `public`, `deprecated`) are ignored.
-- `Route::max_body_size` and `RouteBuilder::max_body_size` hold a per-route body limit.
-
-### Changed
-
-- The Helm chart's `appVersion` and the bundled Kubernetes manifest pin `ghcr.io/xraph/octopus:0.6.0`.
-- The `farp` crate is now 1.3.2, whose `RouteDescriptor` carries `max_body_size`.
-- The minimum supported Rust version is now 1.89, which `kube` 4.2 requires. The image builds on `rust:1.89`.
-- Kubernetes API types are now generated for Kubernetes 1.32 (`k8s-openapi` feature `v1_32`, previously `v1_30`); 0.28 supports 1.32 to 1.36.
-- Regenerated CRDs: the `u16` port fields (`OctopusRoute` `convention.port` and `convention.routeRules[].portOverride`, `OctopusUpstream` `targets[].port`) now declare `maximum: 65535`, so the API server rejects values the operator could never parse. Descriptions keep their line breaks, and empty `categories` / `additionalPrinterColumns` are no longer emitted. Apply the CRDs from the chart again when upgrading.
-- Timestamps the operator and admin API write (resource status conditions, `created_at` in the admin Kubernetes resource list) end in `Z` rather than `+00:00`. Both are RFC 3339.
-
-### Fixed
-
 - FARP push registration with a manifest `version` newer than 1.1.x answered 500 `incompatible protocol version: manifest version 1.3.1, protocol version 1.1.0`, and forge retried it forever. Any `1.x.y` manifest is accepted now. Versions must be numeric `MAJOR.MINOR.PATCH`, with an optional pre-release or build suffix.
 - A config hot reload cleared every route, FARP, admin API and Kubernetes routes included. It now replaces only the routes that came from config.
 - Heartbeat and deregister decode a path-escaped instance id, so `DELETE /_farp/v1/deregister/payments%2F7f9c` finds `payments/7f9c`.
 - A manifest the farp registry can't convert answers an error in place of panicking the request.
 - With the `validation` feature, the manifest JSON schema rejected what farp's Go `ServiceNode` serves: schema types such as `openapi` listed as capabilities, and the empty checksum of a manifest with no schemas. Capabilities are now any non-empty string and the checksum may be empty. The health endpoint must now be non-empty, as the built-in check already required.
+- HTTP/1.1 upstream connections are reused after a response body. A connection still reading its response body when the response head arrived was closed instead of returned to the pool, so most requests with a non-trivial response body opened a new connection. It is now pooled and handed out again once the body is done.
+- The pool's active connection count no longer grows on every failed request; a connection dropped on an error path is no longer counted as in use.
+- A request that arrived over HTTP/3 was forwarded to the upstream marked as HTTP/3, which hyper's HTTP/1.1 client rejects with a panic in the connection task, so every HTTP/3 request to an HTTP/1.1 upstream failed with `502`. Upstream requests now always go out as HTTP/1.1 (HTTP/1.0 is kept).
+- The admin API and the SSE and gRPC proxies read request bodies without any limit. They bypassed the request limits entirely (URI length and header size as well as `max_body_size`), so a large or endless body on one of them was read into memory whole. They now apply the same checks as every other request. The admin API and SSE read the body only up to `max_body_size`, or the route's own limit, answering `413` beyond it, and an oversize SSE body no longer reaches the upstream. gRPC streams its body with a per-message limit (see Changed).
 
 ### Security
 
