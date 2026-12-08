@@ -1,12 +1,12 @@
 //! End-to-end proof that the listener actually serves HTTP/3 over QUIC.
 //!
 //! Binding a UDP socket is not the same as speaking HTTP/3. This drives a real
-//! `h3` client against the listener: QUIC handshake, request, response headers,
-//! and a streamed response body.
+//! `h3` client against the listener: QUIC handshake, request (with a streamed
+//! body), response headers, and a streamed response body.
 
 use bytes::{Buf, Bytes};
 use http::{Request, Response, StatusCode};
-use http_body_util::Full;
+use http_body_util::{BodyExt, Full};
 use octopus_config::types::Http3Config;
 use octopus_core::Result;
 use octopus_http3::{H3Handler, Http3Listener};
@@ -41,7 +41,11 @@ struct EchoPathHandler;
 impl H3Handler for EchoPathHandler {
     type Body = Full<Bytes>;
 
-    async fn handle(&self, req: Request<Full<Bytes>>) -> Result<Response<Self::Body>> {
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
         let version = req.version();
         let body = format!("{} {:?}", req.uri().path(), version);
         Ok(Response::builder()
@@ -185,6 +189,170 @@ async fn serves_a_request_over_quic() {
         "the path must survive the round trip and the handler must see HTTP/3"
     );
 
+    drop(send_request);
+    let _ = drive.await;
+}
+
+/// Reads the request body frame by frame and reports what it saw:
+/// `"<exact size hint before reading> <frames> <bytes>"`, or `"error: ..."`
+/// when the body fails.
+struct BodyReport;
+
+#[async_trait::async_trait]
+impl H3Handler for BodyReport {
+    type Body = Full<Bytes>;
+
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
+        let body = req.into_body();
+        let hint = body.size_hint().exact();
+        let mut body = std::pin::pin!(body);
+        let (mut frames, mut bytes) = (0u64, 0u64);
+        let report = loop {
+            match body.frame().await {
+                None => break format!("{hint:?} {frames} {bytes}"),
+                Some(Err(e)) => break format!("error: {e}"),
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        frames += 1;
+                        bytes += data.len() as u64;
+                    }
+                }
+            }
+        };
+        Ok(Response::new(Full::new(Bytes::from(report))))
+    }
+}
+
+/// Bind a listener serving `handler` on an ephemeral port.
+fn start<H: H3Handler>(handler: H) -> SocketAddr
+where
+    <H::Body as http_body::Body>::Error: Send,
+{
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let tls =
+        octopus_tls::build_quic_server_config_from_pem(TEST_CERT.as_bytes(), TEST_KEY.as_bytes())
+            .unwrap();
+    let listener =
+        Http3Listener::bind("127.0.0.1:0".parse().unwrap(), tls, &Http3Config::default()).unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(listener.serve(Arc::new(handler)));
+    addr
+}
+
+/// Send a POST with `chunks` DATA frames of `chunk` bytes each (and the given
+/// `content-length`, if any); return the status and response body as text.
+async fn post(
+    addr: SocketAddr,
+    chunks: usize,
+    chunk: usize,
+    content_length: Option<u64>,
+) -> (StatusCode, String) {
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("https://localhost/upload");
+    if let Some(len) = content_length {
+        req = req.header(http::header::CONTENT_LENGTH, len);
+    }
+    let mut stream = send_request
+        .send_request(req.body(()).unwrap())
+        .await
+        .unwrap();
+    for _ in 0..chunks {
+        stream
+            .send_data(Bytes::from(vec![b'h'; chunk]))
+            .await
+            .unwrap();
+    }
+    stream.finish().await.unwrap();
+
+    let resp = stream.recv_response().await.expect("a response");
+    let mut body = Vec::new();
+    while let Some(mut data) = stream.recv_data().await.unwrap() {
+        while data.has_remaining() {
+            let c = data.chunk();
+            body.extend_from_slice(c);
+            let n = c.len();
+            data.advance(n);
+        }
+    }
+    drop(send_request);
+    let _ = drive.await;
+    (resp.status(), String::from_utf8(body).unwrap())
+}
+
+/// The handler gets the body as a stream of frames, not one collected blob,
+/// and the declared Content-Length is its exact size hint.
+#[tokio::test]
+async fn request_body_is_streamed_to_the_handler() {
+    let addr = start(BodyReport);
+
+    let (status, report) = post(addr, 64, 16 * 1024, Some(64 * 16 * 1024)).await;
+    assert_eq!(status, StatusCode::OK);
+    let parts: Vec<&str> = report.split(' ').collect();
+    assert_eq!(parts[0], format!("Some({})", 64 * 16 * 1024), "{report}");
+    assert!(
+        parts[1].parse::<u64>().unwrap() > 1,
+        "more than one frame: {report}"
+    );
+    assert_eq!(parts[2], (64 * 16 * 1024).to_string(), "{report}");
+
+    // Without Content-Length the length is unknown up front.
+    let (_, report) = post(addr, 4, 1024, None).await;
+    assert!(report.starts_with("None "), "{report}");
+    assert!(report.ends_with(" 4096"), "{report}");
+}
+
+/// A body that does not match its Content-Length is malformed: the handler
+/// sees an error rather than a silently short or long body.
+#[tokio::test]
+async fn a_body_longer_or_shorter_than_its_content_length_is_an_error() {
+    let addr = start(BodyReport);
+
+    let (_, report) = post(addr, 2, 1024, Some(1024)).await;
+    assert!(
+        report.starts_with("error: ") && report.contains("more than"),
+        "{report}"
+    );
+
+    let (_, report) = post(addr, 1, 1024, Some(4096)).await;
+    assert!(
+        report.starts_with("error: ") && report.contains("declared 4096"),
+        "{report}"
+    );
+}
+
+/// A Content-Length that is not a number is answered 400 without calling the
+/// handler.
+#[tokio::test]
+async fn a_non_numeric_content_length_is_rejected() {
+    let addr = start(BodyReport);
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let req = Request::builder()
+        .method("POST")
+        .uri("https://localhost/upload")
+        .header(http::header::CONTENT_LENGTH, "lots")
+        .body(())
+        .unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let resp = stream.recv_response().await.expect("a response");
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     drop(send_request);
     let _ = drive.await;
 }

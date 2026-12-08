@@ -11,6 +11,7 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `gateway.stream_request_bodies` (default `true`). A body larger than `gateway.request_buffer_size`, or of unknown length (chunked, HTTP/2 without `Content-Length`), is forwarded as it arrives. Set it to `false` to buffer every body as before.
 - `gateway.request_buffer_size` (default 1 MiB): the largest body of known length that is still buffered, and so can be retried.
 - `routes[].buffer_request_body` (default `false`) buffers every body on a route, so its requests can be retried whatever their size.
+- `octopus_http3::RequestBody`: an HTTP/3 request body as an `http_body::Body`, read from its QUIC stream as it is polled. `H3Handler::handle` is generic over the request body type.
 - `Middleware::needs_request_body`. A streamed request runs the middleware chain with an empty placeholder body; a middleware that returns `true` gets the body buffered instead. The default is `true`, so existing custom middleware still sees the body. Built-in middleware opts out unless it reads the body: the WAF with body inspection, body transforms with request rules, the retry middleware and the GraphQL layer on its endpoint keep it buffered.
 
 ### Changed
@@ -22,6 +23,11 @@ Request bodies now stream to the upstream instead of being read into memory firs
 - `routes[].timeout` now bounds the upstream attempt on the main proxy path. Before, only `gateway.request_timeout` applied there. For a streamed upload the timeout covers sending the whole body, so give upload routes a `timeout` longer than `request_timeout`.
 - A request handed back unsent by a pooled upstream connection that had closed goes out on another connection instead of failing.
 - The HTTP/1.1 upstream pool carries a boxed body (`octopus_proxy::UpstreamBody`) instead of `Full<Bytes>`, and `HttpClient::send_body` sends any such body with a per-call timeout. `HttpProxy::proxy_with_retry_timeout` and `HttpProxy::proxy_streaming` are new. `HttpClient::send` and `HttpProxy::proxy_with_retry` keep their signatures.
+- HTTP/3 request bodies are streamed like HTTP/1.1 and HTTP/2 ones instead of being read into memory whole before the request is handled. `max_body_size` (or a route's own limit) applies as the body arrives, a declared `Content-Length` is checked before anything is read, and a large or unknown-length body is streamed to the upstream. A 512 MiB HTTP/3 upload now grows the heap by about 6 MiB. A body that does not match its `Content-Length` fails the request, and a non-numeric `Content-Length` is answered `400`.
+
+### Fixed
+
+- A request that arrived over HTTP/3 was forwarded to the upstream marked as HTTP/3, which hyper's HTTP/1.1 client rejects with a panic in the connection task, so every HTTP/3 request to an HTTP/1.1 upstream failed with `502`. Upstream requests now always go out as HTTP/1.1 (HTTP/1.0 is kept).
 
 ## [0.6.0] - 2026-12-07
 

@@ -166,10 +166,10 @@ pub struct GatewayConfig {
 
     /// Largest request body, in bytes, that is buffered rather than streamed.
     ///
-    /// A body whose length is known up front (`Content-Length`, or an HTTP/3
-    /// body) and is at most this size is read into memory, so the proxy can
-    /// retry it. Larger bodies, and bodies of unknown length, are streamed and
-    /// never retried. Default: 1 MiB.
+    /// A body whose length is known up front (`Content-Length`) and is at
+    /// most this size is read into memory, so the proxy can retry it. Larger
+    /// bodies, and bodies of unknown length, are streamed and never retried.
+    /// Default: 1 MiB.
     #[serde(default = "default_request_buffer_size")]
     pub request_buffer_size: usize,
 

@@ -111,6 +111,15 @@ impl HttpClient {
             "Sending request to upstream"
         );
 
+        // The pool speaks HTTP/1.1. A request that arrived over HTTP/2 or
+        // HTTP/3 keeps its client-side version in `req`, and hyper's HTTP/1
+        // encoder panics on HTTP/3, so the upstream request is always HTTP/1.1
+        // (HTTP/1.0 stays as it is).
+        let mut req = req;
+        if req.version() != http::Version::HTTP_10 {
+            *req.version_mut() = http::Version::HTTP_11;
+        }
+
         let exchange = async {
             let mut req = req;
             let mut connections = 0;

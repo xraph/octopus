@@ -4,22 +4,24 @@
 //! replacing it. Clients discover it through the `Alt-Svc` header advertised
 //! on TCP responses (see `octopus_middleware::AltSvc`).
 //!
-//! # Request bodies are buffered
+//! # Bodies are streamed
 //!
-//! An `h3` request body arrives as a stream of QUIC frames, not as an
-//! `http_body::Body`. This listener collects it into `Full<Bytes>` before
-//! dispatching, so unlike the TCP path, which streams large request bodies to
-//! the upstream, an HTTP/3 request body is held in memory whole. Response
-//! bodies *are* streamed frame by frame.
+//! An `h3` request body arrives as a stream of QUIC frames. The listener hands
+//! it to the handler as an [`http_body::Body`] ([`RequestBody`]) that yields
+//! each frame as it is read, so the handler bounds and streams it exactly as
+//! it does a TCP body: a declared `Content-Length` is the body's exact size
+//! hint, and nothing is held in memory unless the handler buffers it.
+//! Response bodies are streamed back frame by frame.
 
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes};
 use http::{Request, Response};
 use http_body::Body as HttpBody;
-use http_body_util::Full;
 use octopus_config::types::Http3Config;
 use octopus_core::{Error, Result};
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use tracing::{debug, error, warn};
 
 /// Handles a request that arrived over HTTP/3.
@@ -31,8 +33,155 @@ pub trait H3Handler: Send + Sync + 'static {
     /// Response body type, streamed back to the client frame by frame.
     type Body: HttpBody<Data = Bytes> + Send + Unpin + 'static;
 
-    /// Handle one request.
-    async fn handle(&self, req: Request<Full<Bytes>>) -> Result<Response<Self::Body>>;
+    /// Handle one request. The listener passes the request body as a
+    /// [`RequestBody`], read from the QUIC stream only as it is polled.
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: HttpBody<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display;
+}
+
+/// An HTTP/3 request body could not be read, or did not match its
+/// `Content-Length`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestBodyError(String);
+
+impl std::fmt::Display for RequestBodyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP/3 request body: {}", self.0)
+    }
+}
+
+impl std::error::Error for RequestBodyError {}
+
+/// The body of a request received over HTTP/3, read from its QUIC stream as
+/// it is polled.
+///
+/// With a `Content-Length` header the body reports that exact size, and a
+/// body that turns out longer or shorter is an error (RFC 9114, section
+/// 4.1.2). A body dropped before its end tells the client to stop sending
+/// (`H3_NO_ERROR`), as when the gateway answers `413` without reading it.
+pub struct RequestBody<R>
+where
+    R: h3::quic::RecvStream,
+{
+    stream: h3::server::RequestStream<R, Bytes>,
+    declared: Option<u64>,
+    received: u64,
+    done: bool,
+}
+
+impl<R> RequestBody<R>
+where
+    R: h3::quic::RecvStream,
+{
+    fn new(stream: h3::server::RequestStream<R, Bytes>, declared: Option<u64>) -> Self {
+        Self {
+            stream,
+            declared,
+            received: 0,
+            done: false,
+        }
+    }
+
+    fn fail(
+        &mut self,
+        message: String,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, RequestBodyError>>> {
+        self.done = true;
+        Poll::Ready(Some(Err(RequestBodyError(message))))
+    }
+}
+
+impl<R> std::fmt::Debug for RequestBody<R>
+where
+    R: h3::quic::RecvStream,
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestBody")
+            .field("declared", &self.declared)
+            .field("received", &self.received)
+            .field("done", &self.done)
+            .finish()
+    }
+}
+
+impl<R> HttpBody for RequestBody<R>
+where
+    R: h3::quic::RecvStream + Unpin,
+{
+    type Data = Bytes;
+    type Error = RequestBodyError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, Self::Error>>> {
+        let this = self.get_mut();
+        loop {
+            if this.done {
+                return Poll::Ready(None);
+            }
+            match this.stream.poll_recv_data(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return this.fail(format!("read failed: {e}")),
+                Poll::Ready(Ok(None)) => {
+                    this.done = true;
+                    if let Some(declared) = this.declared {
+                        if this.received != declared {
+                            return this.fail(format!(
+                                "ended after {} bytes, but Content-Length declared {declared}",
+                                this.received
+                            ));
+                        }
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Ready(Ok(Some(mut chunk))) => {
+                    let data = chunk.copy_to_bytes(chunk.remaining());
+                    if data.is_empty() {
+                        continue;
+                    }
+                    this.received = this.received.saturating_add(data.len() as u64);
+                    if let Some(declared) = this.declared {
+                        if this.received > declared {
+                            return this.fail(format!(
+                                "more than the {declared} bytes Content-Length declared"
+                            ));
+                        }
+                    }
+                    return Poll::Ready(Some(Ok(http_body::Frame::data(data))));
+                }
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        match self.declared {
+            Some(declared) if !self.done => {
+                http_body::SizeHint::with_exact(declared.saturating_sub(self.received))
+            }
+            Some(_) => http_body::SizeHint::with_exact(0),
+            None => http_body::SizeHint::default(),
+        }
+    }
+}
+
+impl<R> Drop for RequestBody<R>
+where
+    R: h3::quic::RecvStream,
+{
+    fn drop(&mut self) {
+        if !self.done {
+            // The rest of the body is not needed (the request was answered
+            // without it, or abandoned): let the client stop sending it.
+            self.stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        }
+    }
 }
 
 /// A bound QUIC endpoint serving HTTP/3.
@@ -158,41 +307,49 @@ where
 /// Read one request off its QUIC stream, dispatch it, stream the response back.
 async fn serve_request<H, S>(
     req: Request<()>,
-    mut stream: h3::server::RequestStream<S, Bytes>,
+    stream: h3::server::RequestStream<S, Bytes>,
     handler: Arc<H>,
 ) -> Result<()>
 where
     H: H3Handler,
     <H::Body as HttpBody>::Error: Send,
     S: h3::quic::BidiStream<Bytes>,
+    S::RecvStream: Send + Unpin + 'static,
 {
-    // Collect the request body. See the module docs: unlike the TCP path, an
-    // HTTP/3 body is held in memory whole before dispatch.
-    let mut body = BytesMut::new();
-    loop {
-        match stream.recv_data().await {
-            Ok(Some(mut chunk)) => {
-                while chunk.has_remaining() {
-                    let bytes = chunk.chunk().to_vec();
-                    body.put_slice(&bytes);
-                    let n = bytes.len();
-                    chunk.advance(n);
-                }
-            }
-            Ok(None) => break,
-            Err(e) => {
-                return Err(Error::InvalidRequest(format!(
-                    "HTTP/3 body read failed: {e}"
-                )))
-            }
-        }
-    }
+    // The body is read from its own half of the stream as the handler polls
+    // it (see the module docs); responses go out on the other half.
+    let (mut stream, recv) = stream.split();
 
     let (mut parts, ()) = req.into_parts();
     // Mark the transport so downstream code (Alt-Svc suppression, logging,
     // metrics) can tell an h3 request from an h2 one.
     parts.version = http::Version::HTTP_3;
-    let req = Request::from_parts(parts, Full::new(body.freeze()));
+    let declared = parts
+        .headers
+        .get(http::header::CONTENT_LENGTH)
+        .map(|v| v.to_str().ok().and_then(|v| v.trim().parse::<u64>().ok()));
+    let declared = match declared {
+        None => None,
+        Some(Some(len)) => Some(len),
+        Some(None) => {
+            // A Content-Length that is not a number makes the request
+            // malformed (RFC 9114, section 4.1.2).
+            let resp = Response::builder()
+                .status(http::StatusCode::BAD_REQUEST)
+                .body(())
+                .map_err(|e| Error::Internal(format!("failed to build error response: {e}")))?;
+            stream
+                .send_response(resp)
+                .await
+                .map_err(|e| Error::Runtime(format!("failed to send HTTP/3 response: {e}")))?;
+            drop(RequestBody::new(recv, None));
+            return stream
+                .finish()
+                .await
+                .map_err(|e| Error::Runtime(format!("failed to finish HTTP/3 stream: {e}")));
+        }
+    };
+    let req = Request::from_parts(parts, RequestBody::new(recv, declared));
 
     let resp = match handler.handle(req).await {
         Ok(resp) => resp,
