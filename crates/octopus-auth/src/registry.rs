@@ -217,7 +217,7 @@ mod tests {
     #[tokio::test]
     async fn test_registry_basic() {
         let registry =
-            AuthProviderRegistry::new(Some("default".to_string()), Duration::from_secs(60));
+            AuthProviderRegistry::new(Some("default".to_string()), Duration::from_mins(1));
         let provider = Arc::new(MockProvider {
             name: "test".to_string(),
         });

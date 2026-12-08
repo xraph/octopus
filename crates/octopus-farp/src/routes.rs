@@ -223,8 +223,8 @@ mod tests {
     #[test]
     fn parses_go_durations() {
         for (raw, want) in [
-            ("30m0s", Duration::from_secs(1800)),
-            ("1h30m", Duration::from_secs(5400)),
+            ("30m0s", Duration::from_mins(30)),
+            ("1h30m", Duration::from_mins(90)),
             ("1.5s", Duration::from_millis(1500)),
             ("250ms", Duration::from_millis(250)),
             ("10us", Duration::from_micros(10)),
@@ -263,7 +263,7 @@ mod tests {
         )
         .build()
         .unwrap();
-        assert_eq!(route.timeout, Some(Duration::from_secs(1800)));
+        assert_eq!(route.timeout, Some(Duration::from_mins(30)));
         assert_eq!(route.max_body_size, Some(5_368_709_120));
         assert_eq!(route.rate_limit, Some((20, Duration::from_secs(1))));
         let cors = route.cors.expect("cors override");

@@ -6,6 +6,8 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ### Changed
 
+- `kube` 4.2 → 5.3 and `k8s-openapi` 0.28 → 0.29. The minimum supported Rust version is now 1.95, which `kube` 5.1 and later require, and the image builds on `rust:1.95`. (`kube` 5.0 still built on 1.89 but lacks the RUSTSEC-2026-0600 fix, first in 5.2.)
+- Kubernetes API types are now generated for Kubernetes 1.33 (`k8s-openapi` feature `v1_33`, previously `v1_32`); 0.29 supports 1.33 to 1.37. The CRDs are unchanged.
 - Request trailers are forwarded to the upstream. The `Trailer` header is no longer removed as hop-by-hop (it is end-to-end, RFC 9110 section 6.6.2); a request that declares trailers goes upstream chunked so hyper writes the declared fields, and is streamed rather than buffered whatever its size (so it is not retried). Undeclared trailers can't be carried over HTTP/1.1 and are dropped. HTTP/3 request trailers now come through the listener.
 
 ### Fixed

@@ -27,7 +27,7 @@ const NAMESPACE_PLACEHOLDER: &str = "{namespace}";
 const PROVIDER_CACHE_CAPACITY: u64 = 10_000;
 
 /// Evict a per-namespace provider after this long without use.
-const PROVIDER_CACHE_TTI: Duration = Duration::from_secs(3600);
+const PROVIDER_CACHE_TTI: Duration = Duration::from_hours(1);
 
 /// Shared, stateless Rhai engine for convention host-resolution scripts (mirrors
 /// the router's host-resolution path so auth derives the same namespace).

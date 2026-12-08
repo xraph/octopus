@@ -5,7 +5,7 @@
 # ==============================================================================
 
 # ---- chef: shared base with the build toolchain -----------------------------
-FROM rust:1.89-slim AS chef
+FROM rust:1.95-slim AS chef
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \

@@ -209,14 +209,14 @@ mod tests {
     #[test]
     fn binding_applies_rate_limit_and_timeout() {
         let binding = GatewayBinding::new("api.example.cloud")
-            .with_rate_limit(Some((100, Duration::from_secs(60))))
+            .with_rate_limit(Some((100, Duration::from_mins(1))))
             .with_timeout(Some(Duration::from_secs(7)));
         let route = single(expand_gateway_binding(
             base_builder(),
             Some(&binding),
             false,
         ));
-        assert_eq!(route.rate_limit, Some((100, Duration::from_secs(60))));
+        assert_eq!(route.rate_limit, Some((100, Duration::from_mins(1))));
         assert_eq!(route.timeout, Some(Duration::from_secs(7)));
     }
 
