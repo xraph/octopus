@@ -5,7 +5,10 @@
 # ==============================================================================
 
 # ---- chef: shared base with the build toolchain -----------------------------
-FROM rust:1.95-slim AS chef
+# Pin the builder to bookworm, the runtime's release. rust:1.95-slim is trixie,
+# and a binary linked there needs glibc 2.38+, which bookworm (2.36) lacks: the
+# 0.6.1 image failed to start with "GLIBC_2.38 not found".
+FROM rust:1.95-slim-bookworm AS chef
 WORKDIR /app
 RUN apt-get update && apt-get install -y --no-install-recommends \
         pkg-config \
@@ -49,6 +52,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && chown -R octopus:octopus /etc/octopus /var/log/octopus
 
 COPY --from=builder /app/target/release/octopus /usr/local/bin/octopus
+# Fail the build, not the deploy, if the binary can't load on this base.
+RUN ["/usr/local/bin/octopus", "--version"]
 COPY config.example.yaml /etc/octopus/config.example.yaml
 
 ARG VERSION=dev
