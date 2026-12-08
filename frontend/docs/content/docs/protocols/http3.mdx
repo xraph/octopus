@@ -101,6 +101,9 @@ malformed (RFC 9114, section 4.1.2) and fails the request. A `Content-Length` th
 is answered `400`. When the gateway answers without reading the whole body, for example `413`, it
 tells the client to stop sending (`STOP_SENDING` with `H3_NO_ERROR`).
 
+Request trailers (a HEADERS frame after the body) are forwarded like those of any other request; see
+[Request trailers](/docs/configuration/gateway#request-trailers).
+
 Upstream requests always go out as HTTP/1.1, whatever version the client used.
 
 ## Limitations

@@ -104,6 +104,12 @@ fn client_endpoint() -> quinn::Endpoint {
     endpoint
 }
 
+/// Held for the whole of each test in this file. `free_udp_port` releases
+/// its port before the gateway binds it, so two gateways starting at once can
+/// be handed the same port; the second then serves TCP only and its client
+/// reaches the first. Running the tests one at a time rules that out.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// A free UDP port for the gateway's HTTP/3 listener.
 fn free_udp_port() -> u16 {
     std::net::UdpSocket::bind("127.0.0.1:0")
@@ -193,6 +199,7 @@ async fn upload(
 /// upstream, every byte intact, with and without Content-Length.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn http3_upload_is_streamed_to_the_upstream() {
+    let _serial = SERIAL.lock().await;
     let upstream = spawn_upstream().await;
     let (gw, quic, _dir) = start_gateway(upstream.addr()).await;
     let chunks = 24; // 1.5 MiB, under the 2 MiB limit
@@ -212,6 +219,7 @@ async fn http3_upload_is_streamed_to_the_upstream() {
 /// Either way the gateway answers 413 and holds no more than the limit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn oversize_http3_upload_is_rejected() {
+    let _serial = SERIAL.lock().await;
     let upstream = spawn_upstream().await;
     let (gw, quic, _dir) = start_gateway(upstream.addr()).await;
     let chunks = 64; // 4 MiB, over the 2 MiB limit
@@ -231,5 +239,63 @@ async fn oversize_http3_upload_is_rejected() {
         0,
         "the upstream never got a whole body"
     );
+    gw.stop().await;
+}
+
+/// POST `body` over HTTP/3 with a `Trailer` header declaring `x-checksum`,
+/// then send that trailer after the body.
+async fn upload_with_trailer(addr: SocketAddr, body: &[u8], content_length: bool) -> StatusCode {
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+
+    let mut req = Request::builder()
+        .method("POST")
+        .uri("https://localhost/upload")
+        .header(http::header::TRAILER, "x-checksum");
+    if content_length {
+        req = req.header(http::header::CONTENT_LENGTH, body.len());
+    }
+    let mut stream = send_request
+        .send_request(req.body(()).unwrap())
+        .await
+        .unwrap();
+    stream
+        .send_data(bytes::Bytes::copy_from_slice(body))
+        .await
+        .unwrap();
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-checksum", http::HeaderValue::from_static("c0ffee"));
+    stream.send_trailers(trailers).await.unwrap();
+    stream.finish().await.unwrap();
+
+    let resp = stream.recv_response().await.expect("a response");
+    while let Ok(Some(_)) = stream.recv_data().await {}
+    drop(send_request);
+    let _ = drive.await;
+    resp.status()
+}
+
+/// Request trailers sent over HTTP/3 reach the upstream, with or without a
+/// Content-Length. A small declared body is streamed rather than buffered so
+/// its trailers survive.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn http3_request_trailers_reach_the_upstream() {
+    let _serial = SERIAL.lock().await;
+    let upstream = spawn_upstream().await;
+    let (gw, quic, _dir) = start_gateway(upstream.addr()).await;
+
+    for content_length in [true, false] {
+        *upstream.last_trailers.lock().unwrap() = None;
+        let status = upload_with_trailer(quic, b"sixteen byte msg", content_length).await;
+        assert_eq!(status, StatusCode::OK, "content_length={content_length}");
+        let trailers = upstream.last_trailers().unwrap_or_else(|| {
+            panic!("upstream got no trailers (content_length={content_length})")
+        });
+        assert_eq!(trailers.get("x-checksum").unwrap(), "c0ffee");
+    }
     gw.stop().await;
 }

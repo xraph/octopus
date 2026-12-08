@@ -1347,10 +1347,11 @@ impl RequestHandler {
     /// read into memory.
     ///
     /// A body is buffered when it is empty, when its length is known and at
-    /// most `request_buffer_size` (so it can be retried), when streaming is
-    /// off, when the request goes to an internal endpoint (FARP) or a protocol
-    /// handler, when its route sets `buffer_request_body`, or when any
-    /// middleware in the chain needs the body. Everything else streams.
+    /// most `request_buffer_size` (so it can be retried) and it declares no
+    /// trailers, when streaming is off, when the request goes to an internal
+    /// endpoint (FARP) or a protocol handler, when its route sets
+    /// `buffer_request_body`, or when any middleware in the chain needs the
+    /// body. Everything else streams, trailers included.
     fn should_stream_body<B>(&self, parts: &http::request::Parts, body: &B, path: &str) -> bool
     where
         B: http_body::Body,
@@ -1358,8 +1359,11 @@ impl RequestHandler {
         if !self.stream_request_bodies || !self.serves_proxy() || body.is_end_stream() {
             return false;
         }
+        // A body declaring trailers (`Trailer`) streams whatever its size: a
+        // buffered body cannot carry trailers, so buffering would drop them.
+        let declares_trailers = parts.headers.contains_key(http::header::TRAILER);
         if let Some(len) = body.size_hint().exact() {
-            if len == 0 || len <= self.request_buffer_size as u64 {
+            if len == 0 || (len <= self.request_buffer_size as u64 && !declares_trailers) {
                 return false;
             }
         }
@@ -4443,6 +4447,15 @@ mod tests {
         assert!(!decide(&handler, upload(0)), "empty body");
         assert!(!decide(&handler, upload(1024)), "at the buffer size");
         assert!(decide(&handler, upload(1025)), "over the buffer size");
+
+        // A body declaring trailers streams whatever its size: buffering
+        // would drop them.
+        let mut with_trailers = upload(16);
+        with_trailers.headers_mut().insert(
+            http::header::TRAILER,
+            http::HeaderValue::from_static("x-checksum"),
+        );
+        assert!(decide(&handler, with_trailers), "declares trailers");
 
         // Unknown length streams.
         let (parts, _) = upload(0).into_parts();

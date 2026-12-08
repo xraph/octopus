@@ -72,6 +72,21 @@ of any size passes through with memory bounded by a few transport buffers. A bod
 A streamed request still runs the whole middleware chain (auth, rate limits, CORS, scripts) on
 its method, URI and headers before a byte of the body goes upstream.
 
+### Request trailers
+
+Trailer fields a client sends after the body (HTTP/1.1 chunked, HTTP/2 and HTTP/3) are forwarded
+to the upstream on a streamed body. Upstream requests are HTTP/1.1, which carries trailers only in
+a chunked body and only the fields the `Trailer` header declares. So:
+
+- declare them: a request with `Trailer: x-checksum` has its `x-checksum` trailer forwarded, and
+  goes upstream chunked (any `Content-Length` is dropped). Trailers it doesn't declare are dropped;
+- a request that declares trailers is streamed whatever its size, since a buffered body can't
+  carry them, and so is not retried. When the body has to be buffered anyway (a middleware needs
+  it, a route sets `buffer_request_body`, or `stream_request_bodies` is `false`), its trailers are
+  dropped.
+
+gRPC requests go to the upstream over HTTP/2, where trailers need no declaration.
+
 ### Size limit
 
 `max_body_size` applies to both shapes:

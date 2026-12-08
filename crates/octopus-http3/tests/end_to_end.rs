@@ -356,3 +356,142 @@ async fn a_non_numeric_content_length_is_rejected() {
     drop(send_request);
     let _ = drive.await;
 }
+
+/// Reads the whole request body and reports its bytes and any trailers:
+/// `"<bytes> <x-checksum trailer or ->"`.
+struct TrailerReport;
+
+#[async_trait::async_trait]
+impl H3Handler for TrailerReport {
+    type Body = Full<Bytes>;
+
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
+        let collected = match req.into_body().collect().await {
+            Ok(c) => c,
+            Err(e) => return Ok(Response::new(Full::new(Bytes::from(format!("error: {e}"))))),
+        };
+        let trailer = collected
+            .trailers()
+            .and_then(|t| t.get("x-checksum"))
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("-")
+            .to_string();
+        let bytes = collected.to_bytes().len();
+        Ok(Response::new(Full::new(Bytes::from(format!(
+            "{bytes} {trailer}"
+        )))))
+    }
+}
+
+/// Trailers the client sends after the body reach the handler as a final
+/// trailers frame, with and without a Content-Length.
+#[tokio::test]
+async fn request_trailers_reach_the_handler() {
+    let addr = start(TrailerReport);
+    for content_length in [true, false] {
+        let endpoint = client_endpoint();
+        let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+        let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+            .await
+            .unwrap();
+        let drive =
+            tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+        let mut req = Request::builder()
+            .method("POST")
+            .uri("https://localhost/upload")
+            .header(http::header::TRAILER, "x-checksum");
+        if content_length {
+            req = req.header(http::header::CONTENT_LENGTH, 5);
+        }
+        let mut stream = send_request
+            .send_request(req.body(()).unwrap())
+            .await
+            .unwrap();
+        stream
+            .send_data(Bytes::from_static(b"hello"))
+            .await
+            .unwrap();
+        let mut trailers = http::HeaderMap::new();
+        trailers.insert("x-checksum", http::HeaderValue::from_static("c0ffee"));
+        stream.send_trailers(trailers).await.unwrap();
+        stream.finish().await.unwrap();
+        let resp = tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
+            .await
+            .expect("a response within 5s")
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = Vec::new();
+        while let Some(mut chunk) = stream.recv_data().await.unwrap() {
+            while chunk.has_remaining() {
+                let c = chunk.chunk();
+                body.extend_from_slice(c);
+                let n = c.len();
+                chunk.advance(n);
+            }
+        }
+        assert_eq!(
+            String::from_utf8(body).unwrap(),
+            "5 c0ffee",
+            "content_length={content_length}"
+        );
+        drop(send_request);
+        let _ = drive.await;
+    }
+}
+
+/// Reads one body frame, then starts reading the next (which stays pending,
+/// as the client sends no more) and drops the body mid-read.
+struct DropMidRead;
+
+#[async_trait::async_trait]
+impl H3Handler for DropMidRead {
+    type Body = Full<Bytes>;
+
+    async fn handle<B>(&self, req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
+        let mut body = std::pin::pin!(req.into_body());
+        let _ = body.frame().await;
+        let pending =
+            tokio::time::timeout(std::time::Duration::from_millis(100), body.frame()).await;
+        assert!(pending.is_err(), "the second read is still pending");
+        Ok(Response::new(Full::new(Bytes::from_static(b"dropped"))))
+    }
+}
+
+/// Dropping a request body while a read on it is in flight (a timeout, an
+/// early answer) must not panic: the handler's response still goes out.
+#[tokio::test]
+async fn a_body_dropped_mid_read_does_not_panic() {
+    let addr = start(DropMidRead);
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let drive = tokio::spawn(async move { std::future::poll_fn(|cx| driver.poll_close(cx)).await });
+    let req = Request::builder()
+        .method("POST")
+        .uri("https://localhost/upload")
+        .body(())
+        .unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    stream
+        .send_data(Bytes::from_static(b"first"))
+        .await
+        .unwrap();
+    // No more data and no finish: the gateway's next read stays pending.
+    let resp = tokio::time::timeout(std::time::Duration::from_secs(5), stream.recv_response())
+        .await
+        .expect("a response within 5s")
+        .expect("the response, not a stream error");
+    assert_eq!(resp.status(), StatusCode::OK);
+    drop(send_request);
+    let _ = drive.await;
+}
