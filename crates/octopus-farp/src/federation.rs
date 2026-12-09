@@ -7,7 +7,8 @@ use crate::schema::{SchemaDescriptor, SchemaFormat};
 use dashmap::DashMap;
 use octopus_core::{Error, Result};
 use sha2::Digest;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
+use tracing::warn;
 
 // Import external merger types
 use farp::manifest::new_manifest;
@@ -20,6 +21,9 @@ use farp::merger::{AsyncAPIMerger, AsyncAPIServiceSchema, Merger, MergerConfig, 
 pub struct SchemaFederation {
     /// Federated schemas by format
     federated: Arc<DashMap<SchemaFormat, FederatedSchema>>,
+    /// Schemas handed to [`Self::defer_federation`] and not merged yet. The
+    /// lock is also held while merging, so builds never overlap.
+    pending: Arc<Mutex<Option<Vec<SchemaDescriptor>>>>,
     /// Whether to collapse all service tags into a single service-name tag
     collapse_service_tags: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
@@ -46,6 +50,7 @@ impl SchemaFederation {
     pub fn new() -> Self {
         Self {
             federated: Arc::new(DashMap::new()),
+            pending: Arc::new(Mutex::new(None)),
             collapse_service_tags: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -63,8 +68,38 @@ impl SchemaFederation {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Federate schemas from multiple services
+    /// Federate schemas from multiple services now. Anything waiting from
+    /// [`Self::defer_federation`] is dropped: these schemas supersede it.
     pub fn federate_schemas(&self, schemas: Vec<SchemaDescriptor>) -> Result<()> {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        *pending = None;
+        self.federate_now(schemas)
+    }
+
+    /// Keep `schemas` to federate when a federated schema is next read,
+    /// replacing any set still waiting.
+    ///
+    /// Merging is the costly part of a registration: it parses every
+    /// service's documents into several large trees, hundreds of MiB of
+    /// short-lived allocations for a few thousand operations, and it used to
+    /// run on every push although nothing reads the result until someone
+    /// opens the docs. Deferring it makes a burst of registrations cost at
+    /// most one merge, and none until the federated schema is asked for.
+    pub fn defer_federation(&self, schemas: Vec<SchemaDescriptor>) {
+        *self.pending.lock().unwrap_or_else(PoisonError::into_inner) = Some(schemas);
+    }
+
+    /// Merge the deferred schemas, if any.
+    fn build_pending(&self) {
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(schemas) = pending.take() {
+            if let Err(e) = self.federate_now(schemas) {
+                warn!(error = %e, "Schema federation failed");
+            }
+        }
+    }
+
+    fn federate_now(&self, schemas: Vec<SchemaDescriptor>) -> Result<()> {
         // Group by format
         let mut by_format: std::collections::HashMap<SchemaFormat, Vec<SchemaDescriptor>> =
             std::collections::HashMap::new();
@@ -188,7 +223,9 @@ impl SchemaFederation {
                     spec_version: desc.version.clone(),
                     location,
                     content_type: "application/json".to_string(),
-                    inline_schema: Some(schema_value.clone()),
+                    // The merger reads `ServiceSchema::schema`, never this, and a
+                    // copy here cloned the service's whole document on every push.
+                    inline_schema: None,
                     hash,
                     size: desc.content.len() as i64,
                     compatibility: None,
@@ -311,7 +348,9 @@ impl SchemaFederation {
                     spec_version: desc.version.clone(),
                     location,
                     content_type: "application/json".to_string(),
-                    inline_schema: Some(schema_value.clone()),
+                    // The merger reads `ServiceSchema::schema`, never this, and a
+                    // copy here cloned the service's whole document on every push.
+                    inline_schema: None,
                     hash,
                     size: desc.content.len() as i64,
                     compatibility: None,
@@ -415,6 +454,7 @@ impl SchemaFederation {
 
     /// Get federated schema for a format
     pub fn get_federated(&self, format: &SchemaFormat) -> Result<FederatedSchema> {
+        self.build_pending();
         self.federated
             .get(format)
             .map(|f| f.clone())
@@ -424,6 +464,7 @@ impl SchemaFederation {
     /// List all federated formats
     #[must_use]
     pub fn list_formats(&self) -> Vec<SchemaFormat> {
+        self.build_pending();
         self.federated.iter().map(|entry| *entry.key()).collect()
     }
 }
@@ -456,5 +497,55 @@ mod tests {
         let federated = federation.get_federated(&SchemaFormat::OpenApi).unwrap();
         assert!(federated.content.contains("openapi"));
         assert!(federated.content.contains("Federated API"));
+    }
+
+    fn openapi_schema(service: &str, path: &str) -> SchemaDescriptor {
+        SchemaDescriptor {
+            id: format!("{service}-schema"),
+            service: service.to_string(),
+            format: SchemaFormat::OpenApi,
+            version: "1.0.0".to_string(),
+            content: format!(
+                r#"{{"openapi":"3.0.0","info":{{"title":"{service}","version":"1.0.0"}},"paths":{{"{path}":{{"get":{{"responses":{{"200":{{"description":"ok"}}}}}}}}}}}}"#
+            ),
+            checksum: None,
+        }
+    }
+
+    #[test]
+    fn deferred_federation_builds_on_first_read() {
+        let federation = SchemaFederation::new();
+        federation.defer_federation(vec![openapi_schema("a", "/a")]);
+        assert!(
+            federation.federated.is_empty(),
+            "merged before anyone asked"
+        );
+
+        let federated = federation.get_federated(&SchemaFormat::OpenApi).unwrap();
+        assert!(federated.content.contains("/a"));
+        assert!(federation.pending.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn deferred_federation_keeps_only_the_latest_set() {
+        let federation = SchemaFederation::new();
+        federation.defer_federation(vec![openapi_schema("a", "/a")]);
+        federation.defer_federation(vec![openapi_schema("a", "/a"), openapi_schema("b", "/b")]);
+
+        assert_eq!(federation.list_formats(), vec![SchemaFormat::OpenApi]);
+        let federated = federation.get_federated(&SchemaFormat::OpenApi).unwrap();
+        assert_eq!(federated.sources, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[test]
+    fn federating_now_supersedes_a_deferred_set() {
+        let federation = SchemaFederation::new();
+        federation.defer_federation(vec![openapi_schema("old", "/old")]);
+        federation
+            .federate_schemas(vec![openapi_schema("new", "/new")])
+            .unwrap();
+
+        let federated = federation.get_federated(&SchemaFormat::OpenApi).unwrap();
+        assert_eq!(federated.sources, vec!["new".to_string()]);
     }
 }

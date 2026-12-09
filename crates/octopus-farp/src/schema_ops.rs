@@ -136,16 +136,15 @@ pub async fn fetch_manifest_schemas(
     outcome
 }
 
-/// Collect all schemas from registered services and trigger federation.
+/// Collect all schemas from registered services and schedule their federation
+/// (see [`SchemaFederation::defer_federation`]).
 pub fn trigger_federation(registry: &SchemaRegistry, federation: &SchemaFederation) -> Result<()> {
     debug!("Triggering schema federation");
 
-    let service_names = registry.list_services();
     let mut all_schemas = Vec::new();
-
-    for service_name in &service_names {
-        if let Ok(registration) = registry.get_service(service_name) {
-            all_schemas.extend(registration.schemas);
+    for service_name in registry.list_services() {
+        if let Ok(schemas) = registry.get_schemas(&service_name) {
+            all_schemas.extend(schemas);
         }
     }
 
@@ -154,9 +153,10 @@ pub fn trigger_federation(registry: &SchemaRegistry, federation: &SchemaFederati
         return Ok(());
     }
 
+    // The merge itself waits until a federated schema is read.
     let schema_count = all_schemas.len();
-    federation.federate_schemas(all_schemas)?;
+    federation.defer_federation(all_schemas);
 
-    info!(schema_count = schema_count, "Schema federation completed");
+    debug!(schema_count = schema_count, "Schema federation scheduled");
     Ok(())
 }
