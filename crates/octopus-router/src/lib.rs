@@ -11,7 +11,7 @@
 //!
 //! - O(k) lookup time where k is the path length
 //! - Lock-free reads using DashMap
-//! - Pre-compiled regex for wildcards
+//! - Segment-by-segment matching for parameters and wildcards, no regex
 //! - Zero allocations for static routes
 
 #![forbid(unsafe_code)]

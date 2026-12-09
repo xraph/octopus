@@ -217,11 +217,28 @@ impl SchemaRegistry {
             })?;
 
         // Update local cache
+        let instance_id = manifest.instance_id.clone();
         let registration = ServiceRegistration::new(manifest);
-        self.services.insert(service_name.clone(), registration);
+        let replaced = self.services.insert(service_name.clone(), registration);
+
+        // The external registry is keyed by instance id, and a restarted
+        // service comes back under a new one. Without this, every restart
+        // left the previous instance's whole manifest behind for good.
+        if let Some(old) = replaced.filter(|old| old.manifest.instance_id != instance_id) {
+            self.forget_external_instance(&old.manifest.instance_id)
+                .await;
+        }
 
         info!(service = %service_name, "Service registered");
         Ok(())
+    }
+
+    /// Remove `instance_id` from the external registry. A miss is fine: the
+    /// instance may never have reached it.
+    async fn forget_external_instance(&self, instance_id: &str) {
+        if let Err(e) = self.external_registry.delete_manifest(instance_id).await {
+            debug!(instance_id = %instance_id, error = %e, "Instance not removed from external registry");
+        }
     }
 
     /// Update a service registration
@@ -258,28 +275,12 @@ impl SchemaRegistry {
 
     /// Deregister a service
     pub async fn deregister_service(&self, service_name: &str) -> Result<()> {
-        // Get instance ID for external registry
-        let instance_id = if let Some(reg) = self.services.get(service_name) {
-            format!("{}-{}", reg.service_name, reg.manifest.service_version)
-        } else {
-            return Err(Error::Farp(format!(
-                "Service '{service_name}' not registered"
-            )));
-        };
-
-        // Remove from external registry
-        if let Err(e) = self.external_registry.delete_manifest(&instance_id).await {
-            warn!(
-                service = %service_name,
-                error = %e,
-                "Failed to deregister service from external registry"
-            );
-        }
-
-        // Remove from local cache
-        self.services
+        let (_, registration) = self
+            .services
             .remove(service_name)
             .ok_or_else(|| Error::Farp(format!("Service '{service_name}' not registered")))?;
+        self.forget_external_instance(&registration.manifest.instance_id)
+            .await;
 
         info!(service = %service_name, "Service deregistered");
         Ok(())
@@ -346,7 +347,11 @@ impl SchemaRegistry {
 
     /// Get schemas for a service
     pub fn get_schemas(&self, service_name: &str) -> Result<Vec<SchemaDescriptor>> {
-        Ok(self.get_service(service_name)?.schemas)
+        // Clone the schemas alone, not the whole registration and its manifest.
+        self.services
+            .get(service_name)
+            .map(|reg| reg.schemas.clone())
+            .ok_or_else(|| Error::Farp(format!("Service '{service_name}' not registered")))
     }
 
     /// Get total number of registered services
@@ -384,10 +389,12 @@ impl SchemaRegistry {
 
         if let Some(name) = service_name {
             // Remove from external registry (best-effort)
-            let ext_id = format!("{}-{}", instance_id, "deregister");
+            let ext_id = instance_id.to_string();
             let external = self.external_registry.clone();
             tokio::spawn(async move {
-                let _ = external.delete_manifest(&ext_id).await;
+                if let Err(e) = external.delete_manifest(&ext_id).await {
+                    debug!(instance_id = %ext_id, error = %e, "Instance not removed from external registry");
+                }
             });
 
             self.services.remove(&name);
@@ -527,5 +534,61 @@ mod tests {
         let external_manifest = external_registry.get_manifest(&instance_id).await.unwrap();
 
         assert_eq!(external_manifest.service_name, "test-service");
+    }
+
+    /// How many manifests the external registry holds across all services.
+    async fn external_manifest_count(registry: &SchemaRegistry) -> usize {
+        registry
+            .external_registry()
+            .list_manifests("")
+            .await
+            .unwrap()
+            .len()
+    }
+
+    #[tokio::test]
+    async fn re_registering_under_a_new_instance_id_replaces_the_external_manifest() {
+        let registry = SchemaRegistry::new();
+        for restart in 0..5 {
+            let mut manifest = create_test_manifest("svc", "1.0.0");
+            manifest.instance_id = format!("svc-{restart}");
+            manifest.update_checksum().unwrap();
+            registry.register_service(manifest).await.unwrap();
+        }
+
+        assert_eq!(external_manifest_count(&registry).await, 1);
+        let latest = registry
+            .external_registry()
+            .get_manifest("svc-4")
+            .await
+            .unwrap();
+        assert_eq!(latest.instance_id, "svc-4");
+    }
+
+    #[tokio::test]
+    async fn deregistering_removes_the_external_manifest() {
+        let registry = SchemaRegistry::new();
+        let mut manifest = create_test_manifest("by-name", "1.0.0");
+        manifest.instance_id = "by-name-a".to_string();
+        manifest.update_checksum().unwrap();
+        registry.register_service(manifest).await.unwrap();
+        let mut manifest = create_test_manifest("by-id", "1.0.0");
+        manifest.instance_id = "by-id-a".to_string();
+        manifest.update_checksum().unwrap();
+        registry.register_service(manifest).await.unwrap();
+        assert_eq!(external_manifest_count(&registry).await, 2);
+
+        registry.deregister_service("by-name").await.unwrap();
+        assert_eq!(external_manifest_count(&registry).await, 1);
+
+        registry.deregister_by_instance_id("by-id-a").unwrap();
+        // That removal runs on a spawned task.
+        for _ in 0..100 {
+            if external_manifest_count(&registry).await == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(external_manifest_count(&registry).await, 0);
     }
 }
