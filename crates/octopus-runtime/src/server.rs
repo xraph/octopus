@@ -665,6 +665,10 @@ impl Server {
             Some(Arc::new(self.config.clone())),
         );
 
+        // Streamed responses (SSE, gRPC-web) return before the middleware
+        // chain, so the handler applies the same global CORS policy to them.
+        handler.set_cors(self.config.cors.as_ref().map(crate::chain::cors_layer));
+
         // Wire the admin IP allowlist (independent of admin auth).
         handler.set_admin_allowed_ips(&self.config.admin.allowed_ips);
 

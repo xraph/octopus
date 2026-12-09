@@ -3,7 +3,7 @@
 use crate::auth_gateway::MatchedRouteCors;
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{header, HeaderValue, Method, Request, Response, StatusCode};
+use http::{header, HeaderMap, HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use octopus_core::{Middleware, Next, Result};
 use std::fmt;
@@ -88,9 +88,23 @@ impl Cors {
         Self::with_config(config)
     }
 
+    /// Add the CORS response headers to a response that did not pass through
+    /// the middleware chain, such as a streamed SSE or gRPC-web response.
+    /// Applies exactly what the middleware adds to an ordinary response:
+    /// `route_cors`, when present, replaces the global policy.
+    pub fn apply_to_response<B>(
+        &self,
+        request_headers: &HeaderMap,
+        route_cors: Option<&MatchedRouteCors>,
+        response: &mut Response<B>,
+    ) {
+        let config = self.effective_config(route_cors);
+        Self::add_cors_headers(&config, request_headers, response);
+    }
+
     /// Resolve effective CORS config: per-route override or global default
-    fn effective_config(&self, req: &Request<Body>) -> CorsConfig {
-        if let Some(route_cors) = req.extensions().get::<MatchedRouteCors>() {
+    fn effective_config(&self, route_cors: Option<&MatchedRouteCors>) -> CorsConfig {
+        if let Some(route_cors) = route_cors {
             CorsConfig {
                 allowed_origins: route_cors.allowed_origins.clone(),
                 allowed_methods: route_cors
@@ -199,13 +213,12 @@ impl Cors {
     }
 
     /// Add CORS headers to response
-    fn add_cors_headers(
+    fn add_cors_headers<B>(
         config: &CorsConfig,
-        req: &Request<Body>,
-        mut response: Response<Body>,
-    ) -> Response<Body> {
-        let origin = req
-            .headers()
+        request_headers: &HeaderMap,
+        response: &mut Response<B>,
+    ) {
+        let origin = request_headers
             .get(header::ORIGIN)
             .and_then(|v| v.to_str().ok());
 
@@ -230,8 +243,6 @@ impl Cors {
                 HeaderValue::from_static("true"),
             );
         }
-
-        response
     }
 }
 
@@ -268,7 +279,7 @@ impl Middleware for Cors {
 
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         // Resolve effective CORS config (per-route override or global)
-        let effective = self.effective_config(&req);
+        let effective = self.effective_config(req.extensions().get::<MatchedRouteCors>());
 
         // Handle preflight OPTIONS request
         if req.method() == Method::OPTIONS {
@@ -276,8 +287,9 @@ impl Middleware for Cors {
         }
 
         // For actual requests, call next and add CORS headers
-        let response = next.run(req.clone()).await?;
-        Ok(Self::add_cors_headers(&effective, &req, response))
+        let mut response = next.run(req.clone()).await?;
+        Self::add_cors_headers(&effective, req.headers(), &mut response);
+        Ok(response)
     }
 }
 
