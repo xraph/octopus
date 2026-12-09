@@ -26,10 +26,10 @@ parking_lot.workspace = true
 tracing.workspace = true
 
 # Utilities
-regex.workspace = true
 once_cell.workspace = true
 
 [dev-dependencies]
+regex.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt"] }
 criterion.workspace = true
 
