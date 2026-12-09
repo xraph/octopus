@@ -12,6 +12,24 @@ use octopus_config::types::{
 };
 use octopus_core::middleware::Middleware;
 
+/// The CORS layer for the global `cors` policy. The chain runs it for ordinary
+/// responses; the handler applies the same layer to streamed responses (SSE,
+/// gRPC-web), which return before the chain.
+pub(crate) fn cors_layer(c: &CorsGlobalConfig) -> octopus_middleware::Cors {
+    octopus_middleware::Cors::with_config(octopus_middleware::CorsConfig {
+        allowed_origins: c.allowed_origins.clone(),
+        allowed_methods: c
+            .allowed_methods
+            .iter()
+            .filter_map(|m| m.parse().ok())
+            .collect(),
+        allowed_headers: c.allowed_headers.clone(),
+        exposed_headers: c.exposed_headers.clone(),
+        max_age: Duration::from_secs(c.max_age),
+        allow_credentials: c.allow_credentials,
+    })
+}
+
 /// Build the pre-auth request middleware from configuration.
 ///
 /// Currently: response compression, CORS (global policy; per-route overrides are
@@ -39,19 +57,7 @@ pub(crate) fn build_request_middleware(
     }
 
     if let Some(c) = cors {
-        let cfg = octopus_middleware::CorsConfig {
-            allowed_origins: c.allowed_origins.clone(),
-            allowed_methods: c
-                .allowed_methods
-                .iter()
-                .filter_map(|m| m.parse().ok())
-                .collect(),
-            allowed_headers: c.allowed_headers.clone(),
-            exposed_headers: c.exposed_headers.clone(),
-            max_age: Duration::from_secs(c.max_age),
-            allow_credentials: c.allow_credentials,
-        };
-        mws.push(Arc::new(octopus_middleware::Cors::with_config(cfg)));
+        mws.push(Arc::new(cors_layer(c)));
     }
 
     if security_headers.enabled {

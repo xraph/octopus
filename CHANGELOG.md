@@ -4,6 +4,10 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- Streamed responses had no CORS headers. SSE and gRPC-web requests are proxied before the middleware chain runs, and the CORS layer lives in that chain, so a browser refused every streamed response from another origin (an `EventSource` or a `fetch` with `Accept: text/event-stream`) while ordinary JSON requests through the same route worked. The handler now applies the same CORS policy to those responses: the route's override when it has one, the virtual gateway's for an unmatched host, otherwise the global `cors` policy. WebSocket upgrades are unchanged, since browsers do not apply CORS to them.
+
 ## [0.6.2] - 2026-12-08
 
 ### Fixed

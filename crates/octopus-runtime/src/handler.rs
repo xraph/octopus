@@ -236,6 +236,9 @@ pub struct RequestHandler {
     /// Gateway-wide request limits, enforced before the body is read and as it
     /// is buffered or streamed (`None` = disabled).
     request_limits: Option<Arc<octopus_middleware::RequestLimits>>,
+    /// The global CORS policy, applied to streamed responses (SSE, gRPC-web)
+    /// that return before the middleware chain runs (`None` = no CORS).
+    cors: Option<Arc<octopus_middleware::Cors>>,
     /// Stream request bodies too large to buffer to the upstream instead of
     /// reading them into memory (`gateway.stream_request_bodies`).
     stream_request_bodies: bool,
@@ -293,6 +296,37 @@ impl std::fmt::Debug for RequestHandler {
     }
 }
 
+/// The per-request CORS extension the CORS middleware reads for a route or
+/// virtual gateway override.
+fn matched_route_cors(
+    cors: &octopus_router::RouteCorsOverride,
+) -> octopus_middleware::MatchedRouteCors {
+    octopus_middleware::MatchedRouteCors {
+        allowed_origins: cors.allowed_origins.clone(),
+        allowed_methods: cors.allowed_methods.clone(),
+        allowed_headers: cors.allowed_headers.clone(),
+        allow_credentials: cors.allow_credentials,
+        max_age: cors.max_age,
+    }
+}
+
+/// A streamed request's CORS policy and headers, kept to apply to its response.
+struct StreamingCors {
+    cors: Arc<octopus_middleware::Cors>,
+    request_headers: http::HeaderMap,
+    route_cors: Option<octopus_middleware::MatchedRouteCors>,
+}
+
+impl StreamingCors {
+    /// Add the CORS headers to `resp` (nothing when no policy is configured).
+    fn apply(this: Option<Self>, resp: &mut Response<Body>) {
+        if let Some(this) = this {
+            this.cors
+                .apply_to_response(&this.request_headers, this.route_cors.as_ref(), resp);
+        }
+    }
+}
+
 impl RequestHandler {
     /// Create a new request handler
     pub fn new(
@@ -324,6 +358,7 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -382,6 +417,7 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -444,6 +480,7 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -485,6 +522,7 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
+            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -601,6 +639,12 @@ impl RequestHandler {
     /// `gateway.stream_response_bodies`.
     pub fn set_response_streaming(&mut self, enabled: bool) {
         self.stream_response_bodies = enabled;
+    }
+
+    /// Set the global CORS policy applied to streamed responses, which bypass
+    /// the middleware chain. Pass the same policy the chain's CORS layer uses.
+    pub fn set_cors(&mut self, cors: Option<octopus_middleware::Cors>) {
+        self.cors = cors.map(Arc::new);
     }
 
     /// Set the gateway-wide request limits (`None` disables enforcement).
@@ -1031,14 +1075,21 @@ impl RequestHandler {
                 .and_then(|v| v.to_str().ok())
                 .is_some_and(|v| v.contains("text/event-stream"))
             {
-                return self.handle_sse_proxy(req).await;
+                let cors = self.streaming_cors(&req);
+                let mut resp = self.handle_sse_proxy(req).await?;
+                StreamingCors::apply(cors, &mut resp);
+                return Ok(resp);
             }
 
             // ── gRPC proxy ────────────────────────────────────────────────
             // Must intercept BEFORE body buffering to support streaming RPCs.
-            // gRPC over HTTP/2 streams request/response bodies.
+            // gRPC over HTTP/2 streams request/response bodies. gRPC-web
+            // comes from browsers, so it gets CORS headers like SSE.
             if octopus_protocols::GrpcHandler::is_grpc_request_raw(&req) {
-                return self.handle_grpc_proxy(req).await;
+                let cors = self.streaming_cors(&req);
+                let mut resp = self.handle_grpc_proxy(req).await?;
+                StreamingCors::apply(cors, &mut resp);
+                return Ok(resp);
             }
         }
 
@@ -1238,13 +1289,7 @@ impl RequestHandler {
             // Inject per-route CORS override if configured
             if let Some(ref cors_override) = route.cors {
                 req.extensions_mut()
-                    .insert(octopus_middleware::MatchedRouteCors {
-                        allowed_origins: cors_override.allowed_origins.clone(),
-                        allowed_methods: cors_override.allowed_methods.clone(),
-                        allowed_headers: cors_override.allowed_headers.clone(),
-                        allow_credentials: cors_override.allow_credentials,
-                        max_age: cors_override.max_age,
-                    });
+                    .insert(matched_route_cors(cors_override));
             }
 
             // Inject the per-route rate limit (keyed by the route's path pattern)
@@ -1269,14 +1314,7 @@ impl RequestHandler {
                     gateway_id: Some(gw.id.to_string()),
                 });
             if let Some(cors) = &gw.policy.cors {
-                req.extensions_mut()
-                    .insert(octopus_middleware::MatchedRouteCors {
-                        allowed_origins: cors.allowed_origins.clone(),
-                        allowed_methods: cors.allowed_methods.clone(),
-                        allowed_headers: cors.allowed_headers.clone(),
-                        allow_credentials: cors.allow_credentials,
-                        max_age: cors.max_age,
-                    });
+                req.extensions_mut().insert(matched_route_cors(cors));
             }
         }
 
@@ -1507,6 +1545,32 @@ impl RequestHandler {
         }
 
         Ok(Ok(buf.freeze()))
+    }
+
+    /// Capture what a streamed response needs to get its CORS headers, before
+    /// the request is consumed. Streamed responses (SSE, gRPC-web) return
+    /// before the middleware chain, where the CORS layer runs, so they apply
+    /// the same policy here: the route's override when it has one, else the
+    /// virtual gateway's for an unmatched host, else the global policy.
+    fn streaming_cors<B>(&self, req: &Request<B>) -> Option<StreamingCors> {
+        let cors = Arc::clone(self.cors.as_ref()?);
+        let host = Self::request_host(req);
+        let route_cors = match self
+            .router
+            .find_route(&host, req.method(), req.uri().path())
+        {
+            Ok(route) => route.cors.as_ref().map(matched_route_cors),
+            Err(_) => self
+                .gateway_index
+                .load()
+                .resolve(&host)
+                .and_then(|gw| gw.policy.cors.as_ref().map(matched_route_cors)),
+        };
+        Some(StreamingCors {
+            cors,
+            request_headers: req.headers().clone(),
+            route_cors,
+        })
     }
 
     /// Handle WebSocket upgrade requests.
@@ -2932,6 +2996,157 @@ mod tests {
         assert_eq!(received[0].body.len(), 16);
     }
 
+    // ---- CORS on streamed responses ----
+
+    const ALLOWED_ORIGIN: &str = "http://localhost:3330";
+
+    /// The global CORS policy a dev gateway runs with: one allowed origin,
+    /// credentials on.
+    fn dev_cors() -> octopus_middleware::Cors {
+        octopus_middleware::Cors::with_config(octopus_middleware::CorsConfig {
+            allowed_origins: vec![ALLOWED_ORIGIN.to_string()],
+            allow_credentials: true,
+            ..Default::default()
+        })
+    }
+
+    /// A handler with the dev CORS policy, routing `POST /events` to an SSE
+    /// upstream. `route_cors` overrides the policy for that route.
+    async fn sse_cors_handler(
+        route_cors: Option<octopus_router::RouteCorsOverride>,
+    ) -> (RequestHandler, wiremock::MockServer) {
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::method("POST"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_raw("data: hi\n\n", "text/event-stream"),
+            )
+            .mount(&upstream)
+            .await;
+        let mut handler = create_test_handler();
+        let addr = *upstream.address();
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            addr.ip().to_string(),
+            addr.port(),
+        ));
+        handler.router.register_upstream(cluster);
+        handler
+            .router
+            .add_route(
+                octopus_router::RouteBuilder::new()
+                    .method(http::Method::POST)
+                    .path("/events")
+                    .upstream_name("up")
+                    .cors(route_cors)
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
+        handler.set_cors(Some(dev_cors()));
+        (handler, upstream)
+    }
+
+    fn sse_from(origin: &str) -> Request<Full<Bytes>> {
+        Request::post("http://gateway.test/events")
+            .header(http::header::ACCEPT, "text/event-stream")
+            .header(http::header::ORIGIN, origin)
+            .body(Full::new(Bytes::from(r#"{"message":"hi"}"#)))
+            .unwrap()
+    }
+
+    fn header(resp: &Response<Body>, name: http::header::HeaderName) -> Option<&str> {
+        resp.headers().get(name).and_then(|v| v.to_str().ok())
+    }
+
+    /// A streamed (SSE) response returns before the middleware chain runs, so
+    /// it must still carry the CORS headers a buffered response gets, or a
+    /// browser refuses every streamed chat.
+    #[tokio::test]
+    async fn sse_response_carries_cors_headers_for_allowed_origin() {
+        let (handler, _upstream) = sse_cors_handler(None).await;
+
+        let resp = handler.handle(sse_from(ALLOWED_ORIGIN)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&resp, http::header::CONTENT_TYPE),
+            Some("text/event-stream")
+        );
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(ALLOWED_ORIGIN)
+        );
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            Some("true")
+        );
+        assert!(resp
+            .headers()
+            .contains_key(http::header::ACCESS_CONTROL_EXPOSE_HEADERS));
+    }
+
+    #[tokio::test]
+    async fn sse_response_has_no_allow_origin_for_disallowed_origin() {
+        let (handler, _upstream) = sse_cors_handler(None).await;
+
+        let resp = handler
+            .handle(sse_from("https://evil.example"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            None
+        );
+    }
+
+    /// A route's own CORS override governs its streamed responses too.
+    #[tokio::test]
+    async fn sse_response_uses_the_route_cors_override() {
+        let route_origin = "https://studio.example";
+        let (handler, _upstream) = sse_cors_handler(Some(octopus_router::RouteCorsOverride {
+            allowed_origins: vec![route_origin.to_string()],
+            allowed_methods: vec!["POST".to_string()],
+            allowed_headers: vec!["Content-Type".to_string()],
+            allow_credentials: false,
+            max_age: 60,
+        }))
+        .await;
+
+        let resp = handler.handle(sse_from(route_origin)).await.unwrap();
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(route_origin)
+        );
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            None
+        );
+
+        // The global origin is not on the route's list.
+        let resp = handler.handle(sse_from(ALLOWED_ORIGIN)).await.unwrap();
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            None
+        );
+    }
+
+    /// With no CORS policy configured, a streamed response gets no CORS
+    /// headers, as a buffered one does not.
+    #[tokio::test]
+    async fn sse_response_has_no_cors_headers_without_a_policy() {
+        let (mut handler, _upstream) = sse_cors_handler(None).await;
+        handler.set_cors(None);
+
+        let resp = handler.handle(sse_from(ALLOWED_ORIGIN)).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            None
+        );
+    }
+
     // ---- gRPC request bodies stream, with a per-message limit ----
 
     /// A gRPC message frame: uncompressed flag, 4-byte big-endian length,
@@ -3071,6 +3286,39 @@ mod tests {
             .body(http_body_util::StreamBody::new(frames))
             .unwrap();
         (tx, req)
+    }
+
+    /// gRPC-web is called from browsers and also returns before the middleware
+    /// chain runs, so its responses need the CORS headers as well.
+    #[tokio::test]
+    async fn grpc_web_response_carries_cors_headers() {
+        let upstream = grpc_echo_upstream().await;
+        let mut handler = grpc_handler(upstream, 1024 * 1024);
+        handler.set_cors(Some(dev_cors()));
+
+        let call = |origin: &str| {
+            Request::post("http://gateway.test/pkg.Echo/Chat")
+                .header(http::header::CONTENT_TYPE, "application/grpc-web+proto")
+                .header(http::header::ORIGIN, origin)
+                .body(Full::new(grpc_frame(b"one")))
+                .unwrap()
+        };
+
+        let resp = handler.handle(call(ALLOWED_ORIGIN)).await.unwrap();
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            Some(ALLOWED_ORIGIN)
+        );
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_CREDENTIALS),
+            Some("true")
+        );
+
+        let resp = handler.handle(call("https://evil.example")).await.unwrap();
+        assert_eq!(
+            header(&resp, http::header::ACCESS_CONTROL_ALLOW_ORIGIN),
+            None
+        );
     }
 
     /// Next data frame of a response body, within 5 seconds.
