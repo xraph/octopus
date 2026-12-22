@@ -5,6 +5,7 @@ use bytes::Bytes;
 use dashmap::DashMap;
 use http::{Request, Response, StatusCode};
 use http_body_util::Full;
+use octopus_core::middleware::LiveBody;
 use octopus_core::{Middleware, Next, Result};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -194,6 +195,11 @@ impl Middleware for Deduplication {
 
         // Execute the actual request
         let response = next.run(req).await?;
+
+        // An event stream or gRPC response has no body here to store
+        if response.extensions().get::<LiveBody>().is_some() {
+            return Ok(response);
+        }
 
         // Cache the response
         let status = response.status().as_u16();

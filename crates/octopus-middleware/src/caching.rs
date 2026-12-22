@@ -9,6 +9,7 @@ use dashmap::DashMap;
 use http::header::HeaderMap;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
+use octopus_core::middleware::LiveBody;
 use octopus_core::{Middleware, Next, Result};
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
@@ -338,6 +339,11 @@ impl Middleware for Caching {
 
         // Cache miss — forward request
         let resp = next.run(req).await?;
+
+        // An event stream or gRPC response has no body here to store
+        if resp.extensions().get::<LiveBody>().is_some() {
+            return Ok(resp);
+        }
 
         // Check if response is cacheable
         if self.is_cacheable_status(resp.status()) {

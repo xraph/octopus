@@ -4,6 +4,31 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Security
+
+- WebSocket upgrades, SSE requests and gRPC calls skipped authentication. The gateway sent them to the upstream before it looked up the route's auth settings and ran the middleware chain, so token checks, role, scope and policy rules, per-route rate limits, script plugins and the Host/SNI check never saw them. Adding `Accept: text/event-stream`, or `Upgrade: websocket`, or a `Content-Type` of `application/grpc` to a request was enough to reach a protected route with no token. All three now pass the same checks as any other request before the upstream is contacted, and still stream. Every earlier version that proxies these requests is affected; upstreams that check tokens themselves were still protected by that check.
+
+  What to check when upgrading:
+  - With `auth.global_enforce`, a streaming route now needs a valid token (without it, only a wrong token is refused, as on other routes). Set `skip_auth: true` on the ones that are meant to be public.
+  - Browsers cannot set headers on an `EventSource` or a `WebSocket`. The `api_key` provider can read its key from the URL (`query_param`); the `jwt`, `oidc` and `introspection` providers read a header only, so browser clients of those need `fetch` for SSE, or a route whose upstream does the check.
+  - Refusals are plain HTTP responses (`401`, `403`, `429`, `421`), for gRPC too, where clients map them to a gRPC status.
+- Only a `GET` can open a WebSocket. An `Upgrade: websocket` header on another method was accepted and opened a socket to the upstream, including on `OPTIONS`, which authentication lets through for CORS preflights. It is now ignored.
+- A response to an `Accept: text/event-stream` request (or a gRPC call) that is not an event stream (or gRPC) is handled as on any other request, so middleware that rewrites or compresses bodies sees it.
+
+### Added
+
+- `octopus_core::middleware::LiveBody`, a response extension that marks an event stream or a gRPC response. Its body is never read into memory; compression, caching and deduplication pass such a response on untouched, and custom middleware that uses response bodies should do the same.
+- `octopus_core::middleware::WebSocketRequest`, a request extension that marks a WebSocket upgrade. The GraphQL layer uses it to let subscription sockets through on its endpoint.
+
+### Changed
+
+- A middleware whose `needs_request_body` returns `true` (the default for custom middleware) now sees SSE and gRPC request bodies. For gRPC this reads the whole request into memory, up to `max_body_size`, so bidirectional calls need every middleware in the chain to return `false`. All middleware that `octopus serve` enables does, apart from the GraphQL layer on its own endpoint.
+- The per-route and distributed rate limiters no longer ask for request and response bodies, which had turned body streaming off for every route once any route set a `rate_limit`.
+
+### Removed
+
+- `RequestHandler::set_cors` and `Cors::apply_to_response`. Streamed responses get their CORS headers from the CORS middleware in the chain, like every other response.
+
 ### Fixed
 
 - Streamed responses had no CORS headers. SSE and gRPC-web requests are proxied before the middleware chain runs, and the CORS layer lives in that chain, so a browser refused every streamed response from another origin (an `EventSource` or a `fetch` with `Accept: text/event-stream`) while ordinary JSON requests through the same route worked. The handler now applies the same CORS policy to those responses: the route's override when it has one, the virtual gateway's for an unmatched host, otherwise the global `cors` policy. WebSocket upgrades are unchanged, since browsers do not apply CORS to them.

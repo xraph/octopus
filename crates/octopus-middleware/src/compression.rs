@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use http::{header, HeaderValue, Request, Response};
 use http_body_util::{BodyExt, Full};
+use octopus_core::middleware::LiveBody;
 use octopus_core::{Error, Middleware, Next, Result};
 use std::fmt;
 use std::io::Write;
@@ -249,6 +250,11 @@ impl Middleware for Compression {
 
         // Call next middleware
         let response = next.run(req).await?;
+
+        // An event stream or gRPC response is not here to compress
+        if response.extensions().get::<LiveBody>().is_some() {
+            return Ok(response);
+        }
 
         // Check if we should compress
         if !self.should_compress(&response) {

@@ -9,7 +9,8 @@ use bytes::Bytes;
 use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full};
 use hyper::body::Incoming;
-use octopus_core::{middleware::Middleware, Error, Result, UpstreamCluster, UpstreamInstance};
+use octopus_core::middleware::{LiveBody, Middleware, WebSocketRequest};
+use octopus_core::{Error, Result, UpstreamCluster, UpstreamInstance};
 use octopus_farp::FarpApiHandler;
 use octopus_health::{CircuitBreaker, HealthTracker};
 use octopus_metrics::{ActivityLog, MetricsCollector, RequestOutcome};
@@ -133,6 +134,59 @@ fn reattach_streamed_body(
     }
 }
 
+/// How a proxied request is exchanged with its upstream. Chosen from the
+/// request's head, and so by the client: it decides only what happens after
+/// the host check and the middleware chain, which every kind goes through.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExchangeKind {
+    /// An ordinary request.
+    Http,
+    /// A WebSocket upgrade.
+    WebSocket,
+    /// A request that accepts Server-Sent Events.
+    Sse,
+    /// A gRPC or gRPC-web call.
+    Grpc,
+}
+
+impl ExchangeKind {
+    fn of<B>(req: &Request<B>) -> Self {
+        // A handshake is always a GET (RFC 6455 section 4.1), and the upstream
+        // is always sent one. An upgrade on another method is ignored, since
+        // the checks would judge a different request from the one sent (they
+        // let any OPTIONS through, for CORS preflights).
+        if req.method() == http::Method::GET && octopus_protocols::is_websocket_upgrade(req) {
+            Self::WebSocket
+        } else if req
+            .headers()
+            .get(http::header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/event-stream"))
+        {
+            Self::Sse
+        } else if octopus_protocols::GrpcHandler::is_grpc_request_raw(req) {
+            Self::Grpc
+        } else {
+            Self::Http
+        }
+    }
+}
+
+/// The client's side of a WebSocket upgrade, kept out of the middleware chain
+/// and taken once the upstream has accepted the connection.
+type UpgradeSlot = Arc<std::sync::Mutex<Option<hyper::upgrade::OnUpgrade>>>;
+
+/// Whether an upstream response is an open-ended stream of `content_type`. A
+/// response that does not say what it is counts as what was asked for.
+fn is_live_body(headers: &http::HeaderMap, content_type: &str) -> bool {
+    headers.get(http::header::CONTENT_TYPE).is_none_or(|value| {
+        value
+            .as_bytes()
+            .get(..content_type.len())
+            .is_some_and(|start| start.eq_ignore_ascii_case(content_type.as_bytes()))
+    })
+}
+
 /// Process-wide Rhai engine for convention host-resolution scripts. Shared so
 /// the AST cache persists across requests (scripts compile once).
 fn host_script_engine() -> &'static octopus_scripting::RhaiEngine {
@@ -236,9 +290,6 @@ pub struct RequestHandler {
     /// Gateway-wide request limits, enforced before the body is read and as it
     /// is buffered or streamed (`None` = disabled).
     request_limits: Option<Arc<octopus_middleware::RequestLimits>>,
-    /// The global CORS policy, applied to streamed responses (SSE, gRPC-web)
-    /// that return before the middleware chain runs (`None` = no CORS).
-    cors: Option<Arc<octopus_middleware::Cors>>,
     /// Stream request bodies too large to buffer to the upstream instead of
     /// reading them into memory (`gateway.stream_request_bodies`).
     stream_request_bodies: bool,
@@ -310,23 +361,6 @@ fn matched_route_cors(
     }
 }
 
-/// A streamed request's CORS policy and headers, kept to apply to its response.
-struct StreamingCors {
-    cors: Arc<octopus_middleware::Cors>,
-    request_headers: http::HeaderMap,
-    route_cors: Option<octopus_middleware::MatchedRouteCors>,
-}
-
-impl StreamingCors {
-    /// Add the CORS headers to `resp` (nothing when no policy is configured).
-    fn apply(this: Option<Self>, resp: &mut Response<Body>) {
-        if let Some(this) = this {
-            this.cors
-                .apply_to_response(&this.request_headers, this.route_cors.as_ref(), resp);
-        }
-    }
-}
-
 impl RequestHandler {
     /// Create a new request handler
     pub fn new(
@@ -358,7 +392,6 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
-            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -417,7 +450,6 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
-            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -480,7 +512,6 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
-            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -522,7 +553,6 @@ impl RequestHandler {
             probe_routes: ProbeRoutes::default(),
             enforce_sni_check: true,
             request_limits: None,
-            cors: None,
             stream_request_bodies: true,
             request_buffer_size: DEFAULT_REQUEST_BUFFER_SIZE,
             stream_response_bodies: true,
@@ -639,12 +669,6 @@ impl RequestHandler {
     /// `gateway.stream_response_bodies`.
     pub fn set_response_streaming(&mut self, enabled: bool) {
         self.stream_response_bodies = enabled;
-    }
-
-    /// Set the global CORS policy applied to streamed responses, which bypass
-    /// the middleware chain. Pass the same policy the chain's CORS layer uses.
-    pub fn set_cors(&mut self, cors: Option<octopus_middleware::Cors>) {
-        self.cors = cors.map(Arc::new);
     }
 
     /// Set the gateway-wide request limits (`None` disables enforcement).
@@ -1057,41 +1081,19 @@ impl RequestHandler {
                 .map(|r| r.map(Either::Left));
         }
 
-        // Streaming proxies (WebSocket, SSE, gRPC) are proxied traffic, which
-        // the private admin listener never serves.
-        if self.serves_proxy() {
-            // ── WebSocket upgrade ─────────────────────────────────────────
-            // Must intercept BEFORE body buffering so the hyper OnUpgrade
-            // extension is still in the request.
-            if octopus_protocols::is_websocket_upgrade(&req) {
-                return self.handle_websocket_upgrade(req).await;
-            }
-
-            // ── SSE streaming proxy ──────────────────────────────────────
-            // Must intercept BEFORE body buffering so we can stream the response.
-            if req
-                .headers()
-                .get(http::header::ACCEPT)
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.contains("text/event-stream"))
-            {
-                let cors = self.streaming_cors(&req);
-                let mut resp = self.handle_sse_proxy(req).await?;
-                StreamingCors::apply(cors, &mut resp);
-                return Ok(resp);
-            }
-
-            // ── gRPC proxy ────────────────────────────────────────────────
-            // Must intercept BEFORE body buffering to support streaming RPCs.
-            // gRPC over HTTP/2 streams request/response bodies. gRPC-web
-            // comes from browsers, so it gets CORS headers like SSE.
-            if octopus_protocols::GrpcHandler::is_grpc_request_raw(&req) {
-                let cors = self.streaming_cors(&req);
-                let mut resp = self.handle_grpc_proxy(req).await?;
-                StreamingCors::apply(cors, &mut resp);
-                return Ok(resp);
-            }
-        }
+        // WebSocket, SSE and gRPC requests are exchanged with the upstream in
+        // their own way, but only at the end of this function: until then they
+        // take the same path as any other proxied request. The private admin
+        // listener never serves proxied traffic.
+        let kind = if self.serves_proxy() {
+            ExchangeKind::of(&req)
+        } else {
+            ExchangeKind::Http
+        };
+        let mut req = req;
+        let upgrade: UpgradeSlot = Arc::new(std::sync::Mutex::new(
+            (kind == ExchangeKind::WebSocket).then(|| hyper::upgrade::on(&mut req)),
+        ));
 
         // Enforce the header-derived limits (URI, headers, Content-Length)
         // before reading any of the body, so an oversize declared body is
@@ -1100,14 +1102,29 @@ impl RequestHandler {
         // The route's own body limit, when it sets one, replaces the gateway's
         // in every check below and while the body streams.
         let body_max = self.body_size_limit(&parts, &path);
-        if let Some(rejection) = self.check_request_head(&parts, &body, body_max) {
+        let stream = match kind {
+            ExchangeKind::Http => self.should_stream_body(&parts, &body, &path),
+            // A handshake has no body.
+            ExchangeKind::WebSocket => false,
+            // Small in practice; it is the response that streams.
+            ExchangeKind::Sse => false,
+            // A client-streaming or bidirectional call may not end, so its
+            // body is read into memory only for a middleware that needs it.
+            ExchangeKind::Grpc => !self.chain_needs_request_body(&parts),
+        };
+        // A gRPC stream is limited per message, not in total.
+        let head_max = if stream && kind == ExchangeKind::Grpc {
+            Some(usize::MAX)
+        } else {
+            body_max
+        };
+        if let Some(rejection) = self.check_request_head(&parts, &body, head_max) {
             return Ok(rejection);
         }
 
         // Stream the body to the upstream, or read it into memory. A streamed
         // request runs through the middleware chain with an empty placeholder
-        // body; `handle_proxy_request` forwards the real one, once.
-        let stream = self.should_stream_body(&parts, &body, &path);
+        // body; `dispatch` forwards the real one, once.
         let mut req = Request::from_parts(parts, Full::new(Bytes::new()));
         let streamed = if stream {
             let limit = body_max.map(|max| max as u64);
@@ -1117,10 +1134,25 @@ impl RequestHandler {
                 max_body_size = ?limit,
                 "Streaming request body to the upstream"
             );
-            Some(StreamingBody::new(
-                octopus_proxy::body::box_body(body),
-                limit,
-            ))
+            let body = octopus_proxy::body::box_body(body);
+            // `max_body_size` (or the route's own) bounds each gRPC message
+            // rather than the stream's total, as gRPC servers do, so a long
+            // stream is not cut off; grpc-web-text is base64 and can't be
+            // framed in flight, so it is limited in total instead.
+            let per_message = kind == ExchangeKind::Grpc
+                && !req
+                    .headers()
+                    .get(http::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.starts_with("application/grpc-web-text"));
+            Some(if per_message {
+                StreamingBody::grpc(body, limit)
+            } else {
+                StreamingBody::new(body, limit)
+            })
+        } else if kind == ExchangeKind::WebSocket {
+            req.extensions_mut().insert(WebSocketRequest);
+            None
         } else {
             match self.buffer_body(body, body_max).await? {
                 Ok(bytes) => *req.body_mut() = Full::new(bytes),
@@ -1130,7 +1162,7 @@ impl RequestHandler {
         };
 
         // FARP registration and the docs it serves are internal endpoints.
-        if self.serves_internal() {
+        if self.serves_internal() && kind == ExchangeKind::Http {
             // Handle FARP v1 push protocol routes (/_farp/v1/*)
             // Per FARP spec: /_farp/v1/register, /_farp/v1/heartbeat/{id}, etc.
             if path.starts_with("/_farp/v1") {
@@ -1232,9 +1264,10 @@ impl RequestHandler {
             return Ok(Self::private_not_found());
         }
 
-        // Check protocol handlers (WebSocket, gRPC, GraphQL)
+        // Check protocol handlers. The kinds this handler exchanges itself are
+        // not theirs to answer.
         for handler in self.protocol_handlers.iter() {
-            if handler.can_handle(&req) {
+            if kind == ExchangeKind::Http && handler.can_handle(&req) {
                 debug!(
                     protocol = %handler.protocol_type(),
                     "Routing to protocol handler"
@@ -1342,6 +1375,7 @@ impl RequestHandler {
             let final_handler = Box::new(move |req: Request<octopus_core::middleware::Body>| {
                 let handler = handler.clone();
                 let parked = Arc::clone(&parked);
+                let upgrade = Arc::clone(&upgrade);
                 let attempt = attempts.fetch_add(1, Ordering::Relaxed);
                 let body = slot
                     .lock()
@@ -1356,7 +1390,7 @@ impl RequestHandler {
                                 .to_string(),
                         ));
                     }
-                    let response = handler.handle_proxy_request(req, body).await?;
+                    let response = handler.dispatch(kind, req, body, &upgrade).await?;
                     Ok(park_streamed_body(response, &parked, attempt))
                 })
                     as std::pin::Pin<
@@ -1378,7 +1412,31 @@ impl RequestHandler {
         }
 
         // No middleware, handle directly
-        self.handle_proxy_request(req, streamed).await
+        self.dispatch(kind, req, streamed, &upgrade).await
+    }
+
+    /// Exchange a request that passed the checks with its upstream.
+    /// `streamed` is the client's body when it is not in `req`.
+    async fn dispatch(
+        &self,
+        kind: ExchangeKind,
+        req: Request<Full<Bytes>>,
+        streamed: Option<StreamingBody>,
+        upgrade: &UpgradeSlot,
+    ) -> Result<Response<Body>> {
+        match kind {
+            ExchangeKind::Http => self.handle_proxy_request(req, streamed).await,
+            ExchangeKind::WebSocket => self.handle_websocket_upgrade(req, upgrade).await,
+            ExchangeKind::Sse => self.handle_sse_proxy(req).await,
+            ExchangeKind::Grpc => self.handle_grpc_proxy(req, streamed).await,
+        }
+    }
+
+    /// Whether any middleware in the chain needs the body of this request.
+    fn chain_needs_request_body(&self, parts: &http::request::Parts) -> bool {
+        self.middleware_chain
+            .iter()
+            .any(|mw| mw.needs_request_body(parts))
     }
 
     /// Decide whether a request's body is streamed to the upstream rather than
@@ -1421,10 +1479,7 @@ impl RequestHandler {
         {
             return false;
         }
-        !self
-            .middleware_chain
-            .iter()
-            .any(|mw| mw.needs_request_body(parts))
+        !self.chain_needs_request_body(parts)
     }
 
     /// The body-size cap for a request: its route's `max_body_size` when the
@@ -1479,8 +1534,8 @@ impl RequestHandler {
     /// Read a whole request body into memory within the request limits: the
     /// head is checked first ([`check_request_head`](Self::check_request_head)),
     /// then the body is read up to its limit ([`buffer_body`](Self::buffer_body)).
-    /// For paths that need the body in hand (the admin API, SSE and gRPC
-    /// proxies) and so cannot stream it. A rejection comes back as `Err`.
+    /// For the admin API, which needs the body in hand and so cannot stream it.
+    /// A rejection comes back as `Err`.
     async fn read_body_within_limits<B>(
         &self,
         parts: &http::request::Parts,
@@ -1547,48 +1602,23 @@ impl RequestHandler {
         Ok(Ok(buf.freeze()))
     }
 
-    /// Capture what a streamed response needs to get its CORS headers, before
-    /// the request is consumed. Streamed responses (SSE, gRPC-web) return
-    /// before the middleware chain, where the CORS layer runs, so they apply
-    /// the same policy here: the route's override when it has one, else the
-    /// virtual gateway's for an unmatched host, else the global policy.
-    fn streaming_cors<B>(&self, req: &Request<B>) -> Option<StreamingCors> {
-        let cors = Arc::clone(self.cors.as_ref()?);
-        let host = Self::request_host(req);
-        let route_cors = match self
-            .router
-            .find_route(&host, req.method(), req.uri().path())
-        {
-            Ok(route) => route.cors.as_ref().map(matched_route_cors),
-            Err(_) => self
-                .gateway_index
-                .load()
-                .resolve(&host)
-                .and_then(|gw| gw.policy.cors.as_ref().map(matched_route_cors)),
-        };
-        Some(StreamingCors {
-            cors,
-            request_headers: req.headers().clone(),
-            route_cors,
-        })
-    }
-
     /// Handle WebSocket upgrade requests.
     ///
-    /// Called BEFORE body buffering so hyper's `OnUpgrade` extension is preserved.
+    /// Called at the end of the middleware chain, like any proxied request;
+    /// `upgrade` holds the client's connection, taken before the chain ran.
     ///
     /// Flow:
     /// 1. Route match → select upstream instance
     /// 2. Build forwarded headers (X-Forwarded-For, Origin, Cookie, etc.)
     /// 3. **Connect to upstream WS first** (with timeout) — fail fast with 502 if unreachable
-    /// 4. Only on success → build 101 response, extract OnUpgrade
+    /// 4. Only on success → build 101 response, take the client's upgrade
     /// 5. Spawn background proxy task with already-connected upstream
     /// 6. Return 101 to client
-    async fn handle_websocket_upgrade<B>(&self, mut req: Request<B>) -> Result<Response<Body>>
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: std::fmt::Display,
-    {
+    async fn handle_websocket_upgrade(
+        &self,
+        req: Request<Full<Bytes>>,
+        upgrade: &UpgradeSlot,
+    ) -> Result<Response<Body>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let host = Self::request_host(&req);
@@ -1638,8 +1668,13 @@ impl RequestHandler {
         let response =
             octopus_protocols::build_upgrade_response(&req).map_err(Error::InvalidRequest)?;
 
-        // Extract the upgrade future BEFORE returning the response
-        let on_upgrade = hyper::upgrade::on(&mut req);
+        let on_upgrade = upgrade
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+            .ok_or_else(|| {
+                Error::Internal("the client's connection was already upgraded".to_string())
+            })?;
 
         // Track connection
         instance.increment_connections();
@@ -1710,15 +1745,14 @@ impl RequestHandler {
         Ok(response.map(|_| buffered(Bytes::new())))
     }
 
-    /// Handle SSE (Server-Sent Events) proxy requests.
-    ///
-    /// Called BEFORE body buffering so the response body can be streamed
-    /// back to the client without being fully collected first.
     /// Handle SSE (Server-Sent Events) streaming proxy.
     ///
-    /// Called BEFORE body buffering so the `Incoming` body can be forwarded
-    /// (supports POST SSE with request body). Returns the upstream response
-    /// with its `Incoming` body streamed directly to the client — zero buffering.
+    /// Called at the end of the middleware chain, with the request body in
+    /// memory (supports POST SSE). An event stream comes back with its
+    /// `Incoming` body streamed directly to the client, never buffered. The
+    /// client's `Accept` header brought the request here, so any other
+    /// response is treated as on an ordinary request: buffered if a
+    /// middleware needs its body.
     ///
     /// Features:
     /// - Preserves request body (POST SSE support)
@@ -1729,11 +1763,7 @@ impl RequestHandler {
     /// - Tracks active SSE connections via `sse_active_count`
     /// - Upstream connect timeout (10s)
     /// - Connection tracking on upstream instance
-    async fn handle_sse_proxy<B>(&self, req: Request<B>) -> Result<Response<Body>>
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: std::fmt::Display,
-    {
+    async fn handle_sse_proxy(&self, req: Request<Full<Bytes>>) -> Result<Response<Body>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let host = Self::request_host(&req);
@@ -1765,14 +1795,6 @@ impl RequestHandler {
 
         // Decompose request — preserve body for POST SSE
         let (parts, body) = req.into_parts();
-
-        // Read the request body (for a POST SSE request) within the request
-        // limits before connecting upstream. SSE request bodies are small;
-        // it is the response that streams.
-        let body_bytes = match self.read_body_within_limits(&parts, body).await? {
-            Ok(bytes) => bytes,
-            Err(rejection) => return Ok(rejection),
-        };
 
         let mut upstream_builder = http::Request::builder()
             .method(&parts.method)
@@ -1806,7 +1828,7 @@ impl RequestHandler {
         }
 
         let upstream_req = upstream_builder
-            .body(Full::new(body_bytes))
+            .body(body)
             .map_err(|e| Error::Internal(format!("Failed to build SSE upstream request: {e}")))?;
 
         // Connect to upstream with timeout
@@ -1827,6 +1849,15 @@ impl RequestHandler {
             tracing::warn!(status = %status, path = %path, "SSE upstream returned non-success");
         }
 
+        let live = is_live_body(upstream_resp.headers(), "text/event-stream");
+        let mut response = if live {
+            let mut response = upstream_resp.map(streaming);
+            response.extensions_mut().insert(LiveBody);
+            response
+        } else {
+            self.stream_or_collect(Some(&parts), upstream_resp).await?
+        };
+
         // Track connection
         instance.increment_connections();
         self.sse_active_count.fetch_add(1, Ordering::Relaxed);
@@ -1835,9 +1866,6 @@ impl RequestHandler {
         let _metrics = self.metrics_collector.clone();
         let route_key = format!("SSE {path}");
         let _start = Instant::now();
-
-        // Build response — forward upstream headers including Retry
-        let (resp_parts, upstream_body) = upstream_resp.into_parts();
 
         // Spawn cleanup task that fires when the streaming body is dropped
         // (i.e., when client disconnects or upstream ends)
@@ -1857,9 +1885,6 @@ impl RequestHandler {
                 }
             }
         });
-
-        // Return response with streaming body and SSE-appropriate headers
-        let mut response = Response::from_parts(resp_parts, streaming(upstream_body));
 
         // Ensure SSE headers are set even if upstream didn't set them
         let headers = response.headers_mut();
@@ -1915,13 +1940,15 @@ impl RequestHandler {
 
     /// Handle gRPC proxy requests — transparent proxying over HTTP/2
     ///
-    /// Called BEFORE body buffering so streaming RPCs work.
+    /// Called at the end of the middleware chain. The request body is
+    /// `streamed`, message by message as the HTTP/2 connection asks for it, so
+    /// streaming RPCs work; it is in `req` only when a middleware needed it.
     /// Routes gRPC requests to upstream services via HTTP/2 connections.
-    async fn handle_grpc_proxy<B>(&self, req: Request<B>) -> Result<Response<Body>>
-    where
-        B: http_body::Body<Data = Bytes> + Send + 'static,
-        B::Error: std::fmt::Display,
-    {
+    async fn handle_grpc_proxy(
+        &self,
+        req: Request<Full<Bytes>>,
+        streamed: Option<StreamingBody>,
+    ) -> Result<Response<Body>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
         let host = Self::request_host(&req);
@@ -1981,30 +2008,12 @@ impl RequestHandler {
 
         let (parts, body) = req.into_parts();
 
-        // The URI and header limits apply as to any request. The body is
-        // streamed to the upstream as the HTTP/2 connection asks for it, so a
-        // client-streaming or bidirectional RPC flows message by message.
-        // `max_body_size` (or the route's own) bounds each gRPC message rather
-        // than the stream's total, as gRPC servers do, so a long stream is
-        // not cut off; grpc-web-text is base64 and can't be framed in flight,
-        // so it is limited in total instead.
-        if let Some(rejection) = self.check_request_head(&parts, &body, Some(usize::MAX)) {
-            return Ok(rejection);
-        }
+        // For the message of an over-limit error; the body enforces it.
         let limit = self
             .body_size_limit(&parts, parts.uri.path())
             .map(|max| max as u64);
-        let is_web_text = parts
-            .headers
-            .get(http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.starts_with("application/grpc-web-text"));
-        let body = octopus_proxy::body::box_body(body);
-        let body = if is_web_text {
-            StreamingBody::new(body, limit)
-        } else {
-            StreamingBody::grpc(body, limit)
-        };
+        let body = streamed
+            .unwrap_or_else(|| StreamingBody::new(octopus_proxy::body::box_body(body), None));
         let progress = body.progress();
 
         // Build the upstream request
@@ -2054,18 +2063,23 @@ impl RequestHandler {
                     "gRPC upstream response received"
                 );
 
-                // Stream response back — convert Incoming to streaming Body
-                let (mut parts, body) = resp.into_parts();
+                // A gRPC response streams back as it arrives. Anything else the
+                // upstream answers is treated as on an ordinary request.
+                let mut response = if is_live_body(resp.headers(), "application/grpc") {
+                    let mut response = resp.map(streaming);
+                    response.extensions_mut().insert(LiveBody);
+                    response
+                } else {
+                    self.stream_or_collect(Some(&parts), resp).await?
+                };
 
                 // Rewrite redirect headers for proxy-mode routes.
                 Self::apply_redirect_rewrite(
                     &route,
                     &host,
                     Some(&format!("{}:{}", instance.address, instance.port)),
-                    &mut parts.headers,
+                    response.headers_mut(),
                 );
-
-                let response = Response::from_parts(parts, streaming(body));
                 Ok(response)
             }
             Ok(Err(e)) => {
@@ -3044,7 +3058,7 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
-        handler.set_cors(Some(dev_cors()));
+        handler.middleware_chain = Arc::new([Arc::new(dev_cors())]);
         (handler, upstream)
     }
 
@@ -3060,9 +3074,8 @@ mod tests {
         resp.headers().get(name).and_then(|v| v.to_str().ok())
     }
 
-    /// A streamed (SSE) response returns before the middleware chain runs, so
-    /// it must still carry the CORS headers a buffered response gets, or a
-    /// browser refuses every streamed chat.
+    /// A streamed (SSE) response carries the CORS headers a buffered response
+    /// gets, or a browser refuses every streamed chat.
     #[tokio::test]
     async fn sse_response_carries_cors_headers_for_allowed_origin() {
         let (handler, _upstream) = sse_cors_handler(None).await;
@@ -3137,7 +3150,7 @@ mod tests {
     #[tokio::test]
     async fn sse_response_has_no_cors_headers_without_a_policy() {
         let (mut handler, _upstream) = sse_cors_handler(None).await;
-        handler.set_cors(None);
+        handler.middleware_chain = Arc::new([]);
 
         let resp = handler.handle(sse_from(ALLOWED_ORIGIN)).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -3288,13 +3301,13 @@ mod tests {
         (tx, req)
     }
 
-    /// gRPC-web is called from browsers and also returns before the middleware
-    /// chain runs, so its responses need the CORS headers as well.
+    /// gRPC-web is called from browsers, so its responses need the CORS headers
+    /// as well.
     #[tokio::test]
     async fn grpc_web_response_carries_cors_headers() {
         let upstream = grpc_echo_upstream().await;
         let mut handler = grpc_handler(upstream, 1024 * 1024);
-        handler.set_cors(Some(dev_cors()));
+        handler.middleware_chain = Arc::new([Arc::new(dev_cors())]);
 
         let call = |origin: &str| {
             Request::post("http://gateway.test/pkg.Echo/Chat")
@@ -4515,6 +4528,159 @@ mod tests {
             self.seen.lock().unwrap().push(len as usize);
             next.run(req).await
         }
+    }
+
+    /// The Host must match the TLS server name whatever the request asks for,
+    /// and a mismatch is refused before the chain or the upstream sees it.
+    #[tokio::test]
+    async fn the_host_check_covers_every_exchange_kind() {
+        // Nothing listens here: reaching the upstream would be a 502.
+        let mut handler = grpc_handler(([127, 0, 0, 1], 1).into(), 1024);
+        let seen = Arc::default();
+        handler.middleware_chain = Arc::new([Arc::new(BodySpy {
+            needs_body: false,
+            seen: Arc::clone(&seen),
+        })]);
+        let kinds: [(http::Method, &[(&str, &str)]); 4] = [
+            (http::Method::GET, &[]),
+            (
+                http::Method::GET,
+                &[("connection", "upgrade"), ("upgrade", "websocket")],
+            ),
+            (http::Method::GET, &[("accept", "text/event-stream")]),
+            (http::Method::POST, &[("content-type", "application/grpc")]),
+        ];
+        for (method, headers) in kinds {
+            let mut req = Request::builder()
+                .method(method)
+                .uri("http://evil.test/pkg.Echo/Chat")
+                .extension(octopus_tls::TlsSniName(Some("good.test".to_string())));
+            for (name, value) in headers {
+                req = req.header(*name, *value);
+            }
+            let resp = handler
+                .handle(req.body(Full::new(Bytes::new())).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::MISDIRECTED_REQUEST,
+                "{headers:?}"
+            );
+        }
+        assert!(seen.lock().unwrap().is_empty());
+    }
+
+    /// Middleware that inspects request bodies (the WAF, say) sees the body
+    /// of an SSE or gRPC request too, so the headers that select those paths
+    /// do not hide a body from it.
+    #[tokio::test]
+    async fn body_inspecting_middleware_sees_sse_and_grpc_bodies() {
+        let seen = Arc::default();
+        let spy = Arc::new(BodySpy {
+            needs_body: true,
+            seen: Arc::clone(&seen),
+        });
+
+        let (mut handler, _upstream) = sse_cors_handler(None).await;
+        handler.middleware_chain = Arc::new([Arc::clone(&spy) as Arc<dyn Middleware>]);
+        let req = sse_from(ALLOWED_ORIGIN);
+        let sent = http_body::Body::size_hint(req.body()).exact().unwrap() as usize;
+        assert_eq!(handler.handle(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(*seen.lock().unwrap(), [sent]);
+
+        // The buffered call still reaches the upstream whole.
+        let mut handler = grpc_handler(grpc_echo_upstream().await, 64);
+        handler.middleware_chain = Arc::new([spy]);
+        let call = |payload: &[u8]| {
+            Request::post("http://gateway.test/pkg.Echo/Chat")
+                .header(http::header::CONTENT_TYPE, "application/grpc")
+                .body(Full::new(grpc_frame(payload)))
+                .unwrap()
+        };
+        let resp = handler.handle(call(b"one")).await.unwrap();
+        let mut body = resp.into_body();
+        assert_eq!(next_data(&mut body).await, grpc_frame(b"one"));
+        assert_eq!(seen.lock().unwrap().last(), Some(&grpc_frame(b"one").len()));
+
+        // It is held in memory, so it is limited like any buffered body.
+        let resp = handler.handle(call(&[b'x'; 100])).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    /// Middleware that stores or compresses response bodies leaves an event
+    /// stream alone: each client gets the upstream's stream, never an empty
+    /// or stored copy.
+    #[tokio::test]
+    async fn an_event_stream_is_not_stored_or_compressed() {
+        let upstream = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::path("/events"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .insert_header("cache-control", "max-age=60")
+                    .set_body_raw("data: hi\n\n", "text/event-stream; charset=utf-8"),
+            )
+            .mount(&upstream)
+            .await;
+        let handler = create_test_handler();
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.add_instance(UpstreamInstance::new(
+            "u1",
+            upstream.address().ip().to_string(),
+            upstream.address().port(),
+        ));
+        handler.router.register_upstream(cluster);
+        for method in [http::Method::GET, http::Method::POST] {
+            handler
+                .router
+                .add_route(
+                    octopus_router::RouteBuilder::new()
+                        .method(method)
+                        .path("/events")
+                        .upstream_name("up")
+                        .build()
+                        .unwrap(),
+                )
+                .unwrap();
+        }
+        let chains: [Vec<Arc<dyn Middleware>>; 4] = [
+            vec![Arc::new(octopus_middleware::Caching::new())],
+            vec![Arc::new(octopus_middleware::Deduplication::new())],
+            vec![Arc::new(octopus_middleware::Compression::new())],
+            vec![Arc::new(octopus_compression::CompressionMiddleware::new(
+                octopus_compression::CompressionConfig::default(),
+            ))],
+        ];
+        for chain in chains {
+            let mut handler = handler.clone();
+            handler.middleware_chain = Arc::from(chain);
+            for method in [http::Method::GET, http::Method::POST] {
+                for attempt in 0..2 {
+                    let req = Request::builder()
+                        .method(method.clone())
+                        .uri("http://gateway.test/events")
+                        .header(http::header::ACCEPT, "text/event-stream")
+                        .header(http::header::ACCEPT_ENCODING, "gzip, br")
+                        .header("idempotency-key", "k1")
+                        .body(Full::new(Bytes::new()))
+                        .unwrap();
+                    let resp = handler.handle(req).await.unwrap();
+                    let context = format!("{method} {attempt} {:?}", handler.middleware_chain);
+                    assert!(
+                        header(&resp, http::header::CONTENT_ENCODING).is_none(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        header(&resp, http::header::CONTENT_LENGTH),
+                        Some("10"),
+                        "the upstream's own length: {context}"
+                    );
+                    let body = resp.into_body().collect().await.unwrap().to_bytes();
+                    assert_eq!(body, "data: hi\n\n", "{context}");
+                }
+            }
+        }
+        assert_eq!(upstream.received_requests().await.unwrap().len(), 16);
     }
 
     /// A handler with one `POST /upload` route to `upstream` and `chain`.

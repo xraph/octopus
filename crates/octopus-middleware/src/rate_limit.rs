@@ -499,6 +499,20 @@ impl<B: octopus_state::StateBackend> DistributedRateLimit<B> {
 #[cfg(feature = "distributed")]
 #[async_trait]
 impl<B: octopus_state::StateBackend> Middleware for DistributedRateLimit<B> {
+    /// Never reads the request body, so uploads and gRPC calls can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         let window_secs = self.config.window_size.as_secs().max(1);
         let now = std::time::SystemTime::now()
@@ -595,6 +609,20 @@ impl<B: octopus_state::StateBackend> fmt::Debug for RouteRateLimiter<B> {
 #[cfg(feature = "distributed")]
 #[async_trait]
 impl<B: octopus_state::StateBackend> Middleware for RouteRateLimiter<B> {
+    /// Never reads the request body, so uploads and gRPC calls can stream through.
+    fn needs_request_body(&self, _parts: &http::request::Parts) -> bool {
+        false
+    }
+
+    /// Leaves the response body alone, so downloads can stream through.
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
+
     async fn call(&self, req: Request<Body>, next: Next) -> Result<Response<Body>> {
         if let Some(rl) = req.extensions().get::<MatchedRouteRateLimit>().cloned() {
             let window_secs = rl.window_size.as_secs().max(1);

@@ -88,20 +88,6 @@ impl Cors {
         Self::with_config(config)
     }
 
-    /// Add the CORS response headers to a response that did not pass through
-    /// the middleware chain, such as a streamed SSE or gRPC-web response.
-    /// Applies exactly what the middleware adds to an ordinary response:
-    /// `route_cors`, when present, replaces the global policy.
-    pub fn apply_to_response<B>(
-        &self,
-        request_headers: &HeaderMap,
-        route_cors: Option<&MatchedRouteCors>,
-        response: &mut Response<B>,
-    ) {
-        let config = self.effective_config(route_cors);
-        Self::add_cors_headers(&config, request_headers, response);
-    }
-
     /// Resolve effective CORS config: per-route override or global default
     fn effective_config(&self, route_cors: Option<&MatchedRouteCors>) -> CorsConfig {
         if let Some(route_cors) = route_cors {

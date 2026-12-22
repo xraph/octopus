@@ -5,7 +5,7 @@ use crate::config::CompressionConfig;
 use async_trait::async_trait;
 use http::{HeaderValue, Request, Response, StatusCode};
 use http_body_util::BodyExt;
-use octopus_core::middleware::{Body, Middleware, Next};
+use octopus_core::middleware::{Body, LiveBody, Middleware, Next};
 use octopus_core::Result;
 use std::sync::Arc;
 use tracing::{debug, warn};
@@ -73,6 +73,11 @@ impl Middleware for CompressionMiddleware {
 
         // Process the request
         let response = next.run(req).await?;
+
+        // An event stream or gRPC response is not here to compress
+        if response.extensions().get::<LiveBody>().is_some() {
+            return Ok(response);
+        }
 
         // Check if response should be compressed
         if !should_compress_response(&response, &self.config) {
