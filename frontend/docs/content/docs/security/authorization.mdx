@@ -61,19 +61,25 @@ routes:
 
 ## Rhai rules
 
-A Rhai expression evaluates to a boolean: **true means allow, false means deny**. If evaluation
-errors (syntax, runtime, or a non-boolean result), the rule is treated as **deny**. The engine is
-sandboxed with limits — max expression depth 25/10, max 10,000 operations, and max string size 4096
-bytes — so a runaway script is denied rather than hanging the request.
+A route's `authz_rule` evaluates to a boolean: **true means allow, false means deny**. Global rules
+can turn that around with [`action: deny`](#a-global-rule). If evaluation errors (syntax, runtime, or
+a non-boolean result), the request is **denied**, whatever the rule's action. The engine is sandboxed
+with limits — max expression depth 25/10, max 10,000 operations, max string size 4096 bytes, and max
+10,000 elements in an array or map — so a runaway script is denied rather than hanging the request.
 
 Rules run with these variables and helper functions in scope:
 
 - `principal` — a map with `id`, `name`, `roles` (array), `scopes` (array), and `attributes` (map).
+  Attributes keep their JSON type: `principal.attributes.email_verified == true` compares booleans.
+  `introspection` providers put the claims of the response there, `api_key` sets `rate_limit`, and the
+  other providers leave the map empty. A field that does not exist is an error, so a misspelled name
+  denies. For an attribute that only some callers have, use `principal.attributes.get("x")`, which is
+  `()` when `x` is missing, or `principal.attributes.contains("x")`.
 - `request` — a map with `method` and `path`.
 - `has_role(role)` — true if the principal has `role`.
 - `has_scope(scope)` — true if the principal has `scope`.
 - `has_any_role(roles)` — true if the principal has any role in the array.
-- `has_all_roles(roles)` — true if the principal has every role in the array.
+- `has_all_roles(roles)` — true if the principal has every role in the array (so also for `[]`).
 
 ```yaml
 routes:
@@ -85,7 +91,8 @@ routes:
 
 <Callout type="info">
   The Rhai context exposes `request.method` and `request.path` (and the principal), but not request
-  headers or route metadata — those are only available to OPA (below).
+  headers or route metadata — those are only available to OPA (below). There is no clock either
+  (`timestamp()` does not exist), so rules on the time of day also belong in OPA.
 </Callout>
 
 ## Global rules and the engine
@@ -107,18 +114,21 @@ authenticated request after the per-route checks.
 | `description` | string | none | Free-text description. |
 | `engine` | `rhai` \| `opa` \| `both` | inherits `engine` | Override the engine for this rule. |
 | `rule` | string | — | A Rhai expression, or (for OPA) the policy is evaluated remotely. **Required.** |
-| `action` | `allow` \| `deny` | `allow` | How the rule's boolean outcome is interpreted (see below). |
+| `action` | `allow` \| `deny` | `allow` | How the result of a Rhai expression is read (see below). |
 
-How `action` combines with a rule's boolean outcome:
+How `action` combines with the result of a Rhai expression:
 
-| `action` | Rule evaluates to allow (true) | Rule evaluates to deny (false) |
-| --- | --- | --- |
-| `allow` | continue (request stays allowed) | **deny** — "Not allowed by rule" |
-| `deny` | continue | **deny** — "Denied by rule" |
+| `action` | Expression is true | Expression is false | Expression cannot be evaluated |
+| --- | --- | --- | --- |
+| `allow` | continue | **deny** — "Not allowed by rule" | **deny** — "Not allowed by rule" |
+| `deny` | **deny** — "Denied by global rule" | continue | **deny** — "Denied by global rule" |
 
-In other words: with `action: allow`, the rule expresses a condition that *must hold* (a false
-result denies); with `action: deny`, the rule expresses a forbidden condition (a true/deny result
-denies). Any rule can short-circuit to a denial; rules never override an earlier denial.
+In other words: with `action: allow`, the rule expresses a condition that *must hold*; with
+`action: deny`, it expresses a forbidden condition. Any rule can short-circuit to a denial; rules
+never override an earlier denial.
+
+`action` does not turn around the decision of an external engine: when OPA decides a rule, its
+`true` continues and anything else denies, for both actions.
 
 <Callout type="info">
   Each global rule's effective engine is its own `engine` if set, else the top-level

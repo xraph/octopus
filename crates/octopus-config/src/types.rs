@@ -1620,19 +1620,21 @@ pub struct AuthzRule {
     pub engine: Option<AuthzEngine>,
     /// Rule expression (Rhai script or OPA policy path)
     pub rule: String,
-    /// Action when rule matches
+    /// How to read the result of a Rhai expression
     #[serde(default)]
     pub action: AuthzAction,
 }
 
-/// Authorization action
+/// What a true Rhai expression means in a global rule. A rule that cannot be
+/// evaluated refuses the request with either action, and neither changes the
+/// decision of an external engine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AuthzAction {
-    /// Allow the request
+    /// The expression must be true, or the request is refused
     #[default]
     Allow,
-    /// Deny the request
+    /// The request is refused when the expression is true
     Deny,
 }
 
