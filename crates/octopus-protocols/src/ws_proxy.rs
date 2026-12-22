@@ -38,15 +38,19 @@ pub struct WebSocketSessionStats {
 /// Connect to an upstream WebSocket server with timeout and header forwarding.
 ///
 /// Returns the connected stream, or an error if connection fails/times out.
+/// The URL's query string is left out of logs and errors, since it can carry a
+/// token (browsers cannot set headers on a WebSocket).
 pub async fn connect_upstream(
     upstream_url: &str,
     forwarded_headers: &http::HeaderMap,
     config: &WebSocketConfig,
 ) -> Result<WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, String> {
+    let logged_url = upstream_url.split('?').next().unwrap_or_default();
+
     // Build request with forwarded headers
     let mut request = upstream_url
         .into_client_request()
-        .map_err(|e| format!("Invalid upstream WebSocket URL '{upstream_url}': {e}"))?;
+        .map_err(|e| format!("Invalid upstream WebSocket URL '{logged_url}': {e}"))?;
 
     // Inject forwarded headers
     for (key, value) in forwarded_headers {
@@ -68,7 +72,7 @@ pub async fn connect_upstream(
     })?
     .map_err(|e| format!("Upstream WebSocket connect failed: {e}"))?;
 
-    info!(upstream = %upstream_url, "Upstream WebSocket connected");
+    info!(upstream = %logged_url, "Upstream WebSocket connected");
     Ok(stream)
 }
 

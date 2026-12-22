@@ -192,6 +192,50 @@ impl HttpClient {
         }
     }
 
+    /// Send a request on a connection of its own, for a response that may stay
+    /// open for as long as the client does (Server-Sent Events).
+    ///
+    /// The connection is not pooled and takes none of the upstream's
+    /// `max_per_upstream` slots, so open streams cannot starve ordinary
+    /// requests. It closes when the response body ends or is dropped.
+    ///
+    /// The upstream is addressed by `upstream`; `req`'s URI gives the path and
+    /// query. `timeout` covers connecting and receiving the response head.
+    pub async fn send_dedicated(
+        &self,
+        req: Request<UpstreamBody>,
+        upstream: &UpstreamInstance,
+        timeout: Duration,
+    ) -> Result<Response<Incoming>> {
+        let mut req = req;
+        *req.version_mut() = http::Version::HTTP_11;
+        // Sent to the origin itself, so in origin form (RFC 9112 section 3.2.1).
+        *req.uri_mut() = req
+            .uri()
+            .path_and_query()
+            .cloned()
+            .map_or_else(|| http::Uri::from_static("/"), http::Uri::from);
+        if !req.headers().contains_key(http::header::HOST) {
+            let host = format!("{}:{}", upstream.address, upstream.port);
+            req.headers_mut().insert(
+                http::header::HOST,
+                host.parse()
+                    .map_err(|e| Error::InvalidRequest(format!("Invalid host: {e}")))?,
+            );
+        }
+
+        let exchange = async {
+            let mut sender = crate::pool::open_connection(upstream, timeout).await?;
+            sender
+                .send_request(req)
+                .await
+                .map_err(|e| Error::UpstreamConnection(error_chain(&e)))
+        };
+        tokio::time::timeout(timeout, exchange)
+            .await
+            .map_err(|_| Error::UpstreamTimeout)?
+    }
+
     /// Send a request via HTTP/2 (for gRPC and HTTP/2 upstreams)
     pub async fn send_h2(
         &self,

@@ -21,13 +21,76 @@ use octopus_router::{
     gateway_scoped_upstream, BackendStrategy, Convention, ConventionTarget, PathRewrite, Route,
     Router, VirtualGatewayIndex,
 };
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
 /// Body type — Left for buffered, Right for streaming (SSE / chunked)
-pub type Body = Either<Full<Bytes>, Incoming>;
+pub type Body = Either<Full<Bytes>, StreamedBody>;
+
+/// An upstream response body on its way to the client, frame by frame.
+///
+/// An SSE stream also carries its place in the connection counts, given up
+/// when the body ends or is dropped, whichever comes first. That covers a
+/// client that disconnects and a middleware that discards the response.
+#[derive(Debug)]
+pub struct StreamedBody {
+    incoming: Incoming,
+    counted: Option<SseConnection>,
+}
+
+impl http_body::Body for StreamedBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, hyper::Error>>> {
+        let frame = std::task::ready!(Pin::new(&mut self.incoming).poll_frame(cx));
+        if !matches!(frame, Some(Ok(_))) {
+            self.counted = None;
+        }
+        Poll::Ready(frame)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.incoming.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.incoming.size_hint()
+    }
+}
+
+/// One SSE request in the connection counts, the gateway's and its upstream
+/// instance's, for as long as this value lives.
+#[derive(Debug)]
+struct SseConnection {
+    instance: UpstreamInstance,
+    active: Arc<AtomicUsize>,
+}
+
+impl SseConnection {
+    fn open(instance: &UpstreamInstance, active: &Arc<AtomicUsize>) -> Self {
+        instance.increment_connections();
+        active.fetch_add(1, Ordering::Relaxed);
+        Self {
+            instance: instance.clone(),
+            active: Arc::clone(active),
+        }
+    }
+}
+
+impl Drop for SseConnection {
+    fn drop(&mut self) {
+        self.instance.decrement_connections();
+        self.active.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// Dispatch target for the QUIC listener.
 ///
@@ -55,7 +118,10 @@ fn buffered(data: impl Into<Bytes>) -> Body {
 
 /// Create a streaming body from an Incoming response
 fn streaming(incoming: Incoming) -> Body {
-    Either::Right(incoming)
+    Either::Right(StreamedBody {
+        incoming,
+        counted: None,
+    })
 }
 
 /// Marks the placeholder response that stands in, while the middleware chain
@@ -66,7 +132,7 @@ struct StreamedResponseBody(u64);
 
 /// Where a streamed upstream response body waits while its placeholder runs
 /// back through the middleware chain: the attempt that parked it, and the body.
-type ResponseSlot = Arc<std::sync::Mutex<Option<(u64, Incoming)>>>;
+type ResponseSlot = Arc<std::sync::Mutex<Option<(u64, StreamedBody)>>>;
 
 /// Turn the proxy's response into one the middleware chain can carry. A
 /// buffered body passes as is; a streamed one is parked in `slot` (replacing
@@ -80,10 +146,10 @@ fn park_streamed_body(
     let (mut parts, body) = response.into_parts();
     match body {
         Either::Left(full) => Response::from_parts(parts, full),
-        Either::Right(incoming) => {
+        Either::Right(streamed) => {
             *slot
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((attempt, incoming));
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((attempt, streamed));
             parts.extensions.insert(StreamedResponseBody(attempt));
             Response::from_parts(parts, Full::new(Bytes::new()))
         }
@@ -110,13 +176,13 @@ fn reattach_streamed_body(
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
     match parked {
-        Some((attempt, incoming)) if attempt == tag.0 => {
+        Some((attempt, streamed)) if attempt == tag.0 => {
             if http_body::Body::size_hint(&body).exact() != Some(0) {
                 warn!(
                     "A middleware set a body on a streamed response; sending the upstream's body"
                 );
             }
-            Response::from_parts(parts, streaming(incoming))
+            Response::from_parts(parts, Either::Right(streamed))
         }
         _ => {
             error!(
@@ -1646,7 +1712,14 @@ impl RequestHandler {
         let upstream_ws_url = upstream_base
             .replace("http://", "ws://")
             .replace("https://", "wss://");
+        // Logged without the query string, which can carry a token.
         let upstream_url = format!("{upstream_ws_url}{upstream_path}");
+        let connect_url = match req.uri().query() {
+            // A prefix strip can leave no path; the query needs one before it.
+            Some(query) if upstream_path.is_empty() => format!("{upstream_url}/?{query}"),
+            Some(query) => format!("{upstream_url}?{query}"),
+            None => upstream_url.clone(),
+        };
 
         // 2. Build forwarded headers from client request
         let forwarded_headers = octopus_protocols::build_forwarded_headers(&req);
@@ -1654,7 +1727,7 @@ impl RequestHandler {
         // 3. Connect to upstream FIRST — fail fast with 502 if unreachable
         let config = octopus_protocols::WebSocketConfig::default();
         let upstream_stream = octopus_protocols::connect_upstream(
-            &upstream_url,
+            &connect_url,
             &forwarded_headers,
             &config,
         )
@@ -1760,9 +1833,10 @@ impl RequestHandler {
     /// - Forwards: Accept, Last-Event-ID, Authorization, Cookie, Content-Type,
     ///   Content-Length, X-Forwarded-For/Proto/Host, X-Real-IP, Host
     /// - Forwards Retry header from upstream response
-    /// - Tracks active SSE connections via `sse_active_count`
+    /// - Counted in `sse_active_count` and on the upstream instance until the
+    ///   response body ends or is dropped ([`SseConnection`])
+    /// - A connection of its own to the upstream, over TLS for an https one
     /// - Upstream connect timeout (10s)
-    /// - Connection tracking on upstream instance
     async fn handle_sse_proxy(&self, req: Request<Full<Bytes>>) -> Result<Response<Body>> {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
@@ -1785,6 +1859,10 @@ impl RequestHandler {
             tracing::error!(upstream = %upstream_key, error = %e, "No upstream for SSE");
             Error::NoHealthyUpstream
         })?;
+
+        // Counted from here: any way out of this function that does not hand
+        // the count to the response body gives it up.
+        let connection = SseConnection::open(&instance, &self.sse_active_count);
 
         // Build upstream URL with path rewriting + query string
         let upstream_path = Self::compute_upstream_path(&route, &path, &conv_rewrite);
@@ -1827,22 +1905,28 @@ impl RequestHandler {
             upstream_builder = upstream_builder.header("accept", "text/event-stream");
         }
 
-        let upstream_req = upstream_builder
-            .body(body)
+        let mut upstream_req = upstream_builder
+            .body(octopus_proxy::body::full_body(body))
             .map_err(|e| Error::Internal(format!("Failed to build SSE upstream request: {e}")))?;
 
-        // Connect to upstream with timeout
-        use hyper_util::client::legacy::Client;
-        use hyper_util::rt::TokioExecutor;
-        let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+        // An https origin is usually picked by name, so it is sent its own, as
+        // on an ordinary request. The client fills in a missing Host.
+        if instance.is_tls() && !self.proxy.config().preserve_host {
+            upstream_req.headers_mut().remove(http::header::HOST);
+        }
 
-        let upstream_resp = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            client.request(upstream_req),
-        )
-        .await
-        .map_err(|_| Error::UpstreamConnection("SSE upstream connect timeout".to_string()))?
-        .map_err(|e| Error::UpstreamConnection(format!("SSE upstream failed: {e}")))?;
+        // Connect to upstream with timeout
+        let upstream_resp = self
+            .proxy
+            .client()
+            .send_dedicated(upstream_req, &instance, std::time::Duration::from_secs(10))
+            .await
+            .map_err(|e| match e {
+                Error::UpstreamTimeout => {
+                    Error::UpstreamConnection("SSE upstream connect timeout".to_string())
+                }
+                e => Error::UpstreamConnection(format!("SSE upstream failed: {e}")),
+            })?;
 
         let status = upstream_resp.status();
         if !status.is_success() {
@@ -1858,33 +1942,10 @@ impl RequestHandler {
             self.stream_or_collect(Some(&parts), upstream_resp).await?
         };
 
-        // Track connection
-        instance.increment_connections();
-        self.sse_active_count.fetch_add(1, Ordering::Relaxed);
-        let instance_cleanup = instance.clone();
-        let sse_count = self.sse_active_count.clone();
-        let _metrics = self.metrics_collector.clone();
-        let route_key = format!("SSE {path}");
-        let _start = Instant::now();
-
-        // Spawn cleanup task that fires when the streaming body is dropped
-        // (i.e., when client disconnects or upstream ends)
-        tokio::spawn(async move {
-            // Wait for the connection to be fully utilized
-            // This task monitors connection lifetime — cleanup happens when
-            // the streaming body is consumed/dropped by hyper
-            // We rely on Drop semantics; for explicit tracking we'd need
-            // a wrapper stream. For now, just log the metric on a timer.
-            // The actual connection cleanup relies on hyper dropping the body.
-            loop {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-                // Check if the SSE connection is still alive by checking the count
-                // This is a background heartbeat for metrics purposes
-                if sse_count.load(Ordering::Relaxed) == 0 {
-                    break;
-                }
-            }
-        });
+        // The count goes with a streamed body; a buffered one is already read.
+        if let Either::Right(streamed) = response.body_mut() {
+            streamed.counted = Some(connection);
+        }
 
         // Ensure SSE headers are set even if upstream didn't set them
         let headers = response.headers_mut();
@@ -1908,32 +1969,10 @@ impl RequestHandler {
 
         // Record the SSE connection start
         self.metrics_collector.record_request(
-            &route_key,
+            &format!("SSE {path}"),
             std::time::Duration::ZERO,
             RequestOutcome::Success,
         );
-
-        // Schedule cleanup when the response body is eventually dropped
-        let instance_for_drop = instance_cleanup;
-        let sse_drop_count = self.sse_active_count.clone();
-        let metrics_drop = self.metrics_collector.clone();
-        let route_key_drop = route_key;
-        tokio::spawn(async move {
-            // We can't directly detect body drop, but we decrement after a
-            // reasonable SSE session max lifetime or when the server shuts down.
-            // In practice, hyper will close the connection when client disconnects,
-            // which closes the upstream body stream, which ends the SSE.
-            // For accurate tracking, we'd wrap the body in a custom stream.
-            // For now, rely on the upstream connection close propagating.
-            // TODO: Wrap in custom body adapter for precise drop detection
-            let _ = (
-                instance_for_drop,
-                sse_drop_count,
-                metrics_drop,
-                route_key_drop,
-                _start,
-            );
-        });
 
         Ok(response)
     }

@@ -282,7 +282,7 @@ async fn serve_connection<H: H3Handler>(conn: quinn::Connection, handler: Arc<H>
 where
     <H::Body as HttpBody>::Error: Send,
 {
-    let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn))
+    let mut h3_conn = h3::server::Connection::new(h3_quinn::Connection::new(conn.clone()))
         .await
         .map_err(|e| Error::Runtime(format!("HTTP/3 handshake failed: {e}")))?;
 
@@ -290,13 +290,14 @@ where
         match h3_conn.accept().await {
             Ok(Some(resolver)) => {
                 let handler = Arc::clone(&handler);
+                let conn = conn.clone();
                 tokio::spawn(async move {
                     // h3 hands back a resolver so the caller decides when to
                     // pay for header decoding; resolving yields the request
                     // and its bidirectional stream.
                     match resolver.resolve_request().await {
                         Ok((req, stream)) => {
-                            if let Err(e) = serve_request(req, stream, handler).await {
+                            if let Err(e) = serve_request(req, stream, handler, &conn).await {
                                 warn!(error = %e, "HTTP/3 request failed");
                             }
                         }
@@ -317,6 +318,7 @@ async fn serve_request<H, S>(
     req: Request<()>,
     stream: h3::server::RequestStream<S, Bytes>,
     handler: Arc<H>,
+    conn: &quinn::Connection,
 ) -> Result<()>
 where
     H: H3Handler,
@@ -385,7 +387,19 @@ where
         .map_err(|e| Error::Runtime(format!("failed to send HTTP/3 response: {e}")))?;
 
     let mut body = std::pin::pin!(body);
-    while let Some(frame) = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)).await {
+    // Writing a frame fails once the client is gone, but a body can be silent
+    // for a long time (an event stream), so watch the connection meanwhile.
+    let mut closed = std::pin::pin!(conn.closed());
+    loop {
+        let frame = tokio::select! {
+            biased;
+            frame = std::future::poll_fn(|cx| body.as_mut().poll_frame(cx)) => frame,
+            reason = &mut closed => {
+                debug!(%reason, "HTTP/3 client disconnected before the response ended");
+                return Ok(());
+            }
+        };
+        let Some(frame) = frame else { break };
         let frame =
             frame.map_err(|_| Error::Internal("response body stream failed".to_string()))?;
         if let Ok(data) = frame.into_data() {

@@ -11,6 +11,7 @@ use octopus_config::types::Http3Config;
 use octopus_core::Result;
 use octopus_http3::{H3Handler, Http3Listener};
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----
@@ -494,4 +495,69 @@ async fn a_body_dropped_mid_read_does_not_panic() {
     assert_eq!(resp.status(), StatusCode::OK);
     drop(send_request);
     let _ = drive.await;
+}
+
+/// Answers with one data frame, then keeps the body open and silent. The
+/// counter holds the number of bodies not yet dropped.
+struct SilentStream(Arc<AtomicUsize>);
+
+struct OpenBody(Arc<AtomicUsize>);
+
+impl Drop for OpenBody {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[async_trait::async_trait]
+impl H3Handler for SilentStream {
+    type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, std::convert::Infallible>;
+
+    async fn handle<B>(&self, _req: Request<B>) -> Result<Response<Self::Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        let open = OpenBody(Arc::clone(&self.0));
+        let frames = futures::stream::unfold((true, open), |(first, open)| async move {
+            if !first {
+                std::future::pending::<()>().await;
+            }
+            let frame = http_body::Frame::data(Bytes::from_static(b"one"));
+            Some((Ok(frame), (false, open)))
+        });
+        Ok(Response::new(
+            http_body_util::StreamBody::new(frames).boxed_unsync(),
+        ))
+    }
+}
+
+/// A response body still open when the client's connection goes away is
+/// dropped, even if it has nothing to send at the time.
+#[tokio::test]
+async fn a_silent_response_body_is_dropped_when_the_client_disconnects() {
+    let open = Arc::new(AtomicUsize::new(0));
+    let addr = start(SilentStream(Arc::clone(&open)));
+
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(addr, "localhost").unwrap().await.unwrap();
+    let (_driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn.clone()))
+        .await
+        .unwrap();
+    let req = Request::get("https://localhost/events").body(()).unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    stream.recv_response().await.expect("a response");
+    assert!(stream.recv_data().await.unwrap().is_some());
+    assert_eq!(open.load(Ordering::SeqCst), 1);
+
+    conn.close(0u32.into(), b"gone");
+    for _ in 0..150 {
+        if open.load(Ordering::SeqCst) == 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("the response body is still held after the client disconnected");
 }
