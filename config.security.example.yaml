@@ -134,39 +134,35 @@ auth:
       cache_ttl: 5m
       fail_open: false  # Deny if OPA is unreachable
 
-    # Global authorization rules (applied to all authenticated requests)
+    # Global authorization rules (applied to all authenticated requests), in
+    # order. `action` says how to read a Rhai expression:
+    #   allow (default)  the expression must be true, or the request is refused
+    #   deny             the request is refused when the expression is true
+    # A rule that cannot be evaluated refuses the request, whatever its action.
+    #
+    # Rhai rules see `principal` and `request` (method and path). They have no
+    # clock and no request headers; OPA receives the headers, so rules on the
+    # time of day or the client address belong in the policy.
     global_rules:
       - name: "block-suspended-users"
         description: "Deny access to suspended accounts"
-        rule: '!principal.attributes.contains("suspended")'
+        # Attributes are what the identity provider said about the caller. Only
+        # `introspection` providers fill them in (`api_key` sets `rate_limit`).
+        engine: rhai
+        rule: 'principal.attributes.get("suspended") == true'
         action: deny
 
-      - name: "require-email-verified"
-        description: "Only verified emails can access the API"
-        rule: 'principal.attributes.get("email_verified") == true'
+      - name: "internal-paths-for-services"
+        description: "Only services can call internal paths"
+        engine: rhai
+        rule: 'request.path.starts_with("/internal/") && !has_role("service")'
         action: deny
 
-      - name: "read-only-outside-business-hours"
-        description: "Non-admin users can only read outside 9-17 UTC"
-        rule: |
-          let hour = timestamp().hour;
-          if hour < 9 || hour > 17 {
-            request.method == "GET" || has_role("admin")
-          } else {
-            true
-          }
-        action: deny
-
-      - name: "ip-restrict-admin-writes"
-        description: "Admin write operations only from trusted IPs"
-        rule: |
-          if has_role("admin") && request.method != "GET" {
-            let ip = request.headers.get("x-forwarded-for");
-            ip.starts_with("10.") || ip.starts_with("192.168.")
-          } else {
-            true
-          }
-        action: deny
+      - name: "opa-policy"
+        description: "Everything else is up to the policy server"
+        engine: opa
+        # The decision is the response of `opa.endpoint`; this is not evaluated.
+        rule: "data.octopus.authz.allow"
 
 # ============================================================================
 # Admin Dashboard Configuration

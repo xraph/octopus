@@ -4,6 +4,7 @@ use crate::authzen::{AuthZenClient, Authorizer};
 use crate::opa::{AuthzContext, AuthzDecision, OpaClient};
 use crate::registry::Principal;
 use octopus_config::types::{AuthzAction, AuthzConfig, AuthzEngine, AuthzRule};
+use rhai::packages::{Package, StandardPackage};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::warn;
@@ -25,7 +26,8 @@ pub struct AuthzEvaluator {
     global_rules: Vec<AuthzRule>,
     opa: Option<Arc<OpaClient>>,
     authzen: Option<Arc<AuthZenClient>>,
-    rhai_engine: rhai::Engine,
+    /// Rhai's standard functions, shared by the engine each rule runs on.
+    rhai_std: rhai::Shared<rhai::Module>,
 }
 
 impl std::fmt::Debug for AuthzEvaluator {
@@ -54,18 +56,12 @@ impl AuthzEvaluator {
             None
         };
 
-        // Create a single Rhai engine to reuse across evaluations
-        let mut rhai_engine = rhai::Engine::new();
-        rhai_engine.set_max_expr_depths(25, 10);
-        rhai_engine.set_max_operations(10_000);
-        rhai_engine.set_max_string_size(4096);
-
         Ok(Self {
             engine: config.engine.clone(),
             global_rules: config.global_rules.clone(),
             opa,
             authzen,
-            rhai_engine,
+            rhai_std: StandardPackage::new().as_shared_module(),
         })
     }
 
@@ -135,10 +131,14 @@ impl AuthzEvaluator {
 
         // 3. Evaluate custom route-level rule
         if let Some(ref rule) = route_ctx.custom_rule {
-            let decision =
-                self.evaluate_rhai_rule_sync(rule, principal, request_method, request_path)?;
-            if let AuthzDecision::Deny(_) = decision {
-                return Ok(decision);
+            match self.evaluate_rhai_rule(rule, principal, request_method, request_path) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Ok(AuthzDecision::Deny(
+                        "Authz rule evaluated to false".to_string(),
+                    ))
+                }
+                Err(reason) => return Ok(AuthzDecision::Deny(reason)),
             }
         }
 
@@ -165,162 +165,169 @@ impl AuthzEvaluator {
         }
 
         // 4. Evaluate global rules
-        for global_rule in &self.global_rules {
-            let decision = match global_rule.engine.as_ref().unwrap_or(&self.engine) {
-                AuthzEngine::Opa | AuthzEngine::Both => {
-                    if let Some(ref opa) = self.opa {
-                        let ctx = self.build_context(
-                            principal,
-                            request_method,
-                            request_path,
-                            request_headers,
-                            route_upstream,
-                            route_metadata,
-                        );
-                        opa.evaluate(&ctx).await?
-                    } else {
-                        self.evaluate_rhai_rule_sync(
-                            &global_rule.rule,
-                            principal,
-                            request_method,
-                            request_path,
-                        )?
-                    }
-                }
-                AuthzEngine::AuthZen => {
-                    if let Some(ref pdp) = self.authzen {
-                        let ctx = self.build_context(
-                            principal,
-                            request_method,
-                            request_path,
-                            request_headers,
-                            route_upstream,
-                            route_metadata,
-                        );
-                        pdp.evaluate(&ctx).await?
-                    } else {
-                        self.evaluate_rhai_rule_sync(
-                            &global_rule.rule,
-                            principal,
-                            request_method,
-                            request_path,
-                        )?
-                    }
-                }
-                AuthzEngine::Rhai => self.evaluate_rhai_rule_sync(
-                    &global_rule.rule,
+        for rule in &self.global_rules {
+            let context = || {
+                self.build_context(
                     principal,
                     request_method,
                     request_path,
-                )?,
+                    request_headers,
+                    route_upstream,
+                    route_metadata,
+                )
             };
-
-            match (&global_rule.action, &decision) {
-                (AuthzAction::Deny, AuthzDecision::Allow) => {
-                    // Rule says "deny when expression is true" - expression returned allow (false)
-                    // So don't deny
+            // An external engine answers "allow" or "deny" itself; `action`
+            // says how to read the result of a Rhai expression.
+            let engine = rule.engine.as_ref().unwrap_or(&self.engine);
+            let refused = match (engine, &self.opa, &self.authzen) {
+                (AuthzEngine::Opa | AuthzEngine::Both, Some(opa), _) => {
+                    opa.evaluate(&context()).await? != AuthzDecision::Allow
                 }
-                (AuthzAction::Deny, AuthzDecision::Deny(_)) => {
-                    // Rule says "deny when true" - expression returned deny (true matched)
-                    return Ok(AuthzDecision::Deny(format!(
-                        "Denied by global rule '{}'",
-                        global_rule.name
-                    )));
+                (AuthzEngine::AuthZen, _, Some(pdp)) => {
+                    pdp.evaluate(&context()).await? != AuthzDecision::Allow
                 }
-                (AuthzAction::Allow, AuthzDecision::Deny(_)) => {
-                    // Rule says "allow when true" but expression returned false
-                    return Ok(AuthzDecision::Deny(format!(
-                        "Not allowed by rule '{}'",
-                        global_rule.name
-                    )));
+                _ => {
+                    match self.evaluate_rhai_rule(
+                        &rule.rule,
+                        principal,
+                        request_method,
+                        request_path,
+                    ) {
+                        Ok(result) => result == (rule.action == AuthzAction::Deny),
+                        Err(_) => true,
+                    }
                 }
-                _ => {} // Allow + Allow = continue
+            };
+            if refused {
+                return Ok(AuthzDecision::Deny(match rule.action {
+                    AuthzAction::Allow => format!("Not allowed by rule '{}'", rule.name),
+                    AuthzAction::Deny => format!("Denied by global rule '{}'", rule.name),
+                }));
             }
         }
 
         Ok(AuthzDecision::Allow)
     }
 
-    /// Evaluate a Rhai authorization rule using the shared engine
-    fn evaluate_rhai_rule_sync(
+    /// Evaluate a Rhai rule to its boolean result. A rule that cannot be
+    /// compiled, fails, exceeds a limit or gives anything but a boolean is an
+    /// error, which callers must refuse whatever the rule was meant to do.
+    fn evaluate_rhai_rule(
         &self,
         rule: &str,
         principal: &Principal,
         request_method: &str,
         request_path: &str,
-    ) -> anyhow::Result<AuthzDecision> {
-        let mut scope = rhai::Scope::new();
-
-        // Build principal map
+    ) -> Result<bool, String> {
         let mut principal_map = rhai::Map::new();
         principal_map.insert("id".into(), principal.id.clone().into());
         principal_map.insert("name".into(), principal.name.clone().into());
-        let roles_array: rhai::Array = principal
-            .roles
+        principal_map.insert("roles".into(), string_array(&principal.roles));
+        principal_map.insert("scopes".into(), string_array(&principal.scopes));
+        let attributes: rhai::Map = principal
+            .attributes
             .iter()
-            .map(|r| rhai::Dynamic::from(r.clone()))
+            .map(|(k, v)| (k.into(), json_to_rhai(v)))
             .collect();
-        principal_map.insert("roles".into(), roles_array.into());
-        let scopes_array: rhai::Array = principal
-            .scopes
-            .iter()
-            .map(|s| rhai::Dynamic::from(s.clone()))
-            .collect();
-        principal_map.insert("scopes".into(), scopes_array.into());
+        principal_map.insert("attributes".into(), attributes.into());
 
-        // Build attributes map
-        let mut attrs_map = rhai::Map::new();
-        for (k, v) in &principal.attributes {
-            if let Some(s) = v.as_str() {
-                attrs_map.insert(k.clone().into(), s.to_string().into());
-            } else {
-                attrs_map.insert(k.clone().into(), v.to_string().into());
-            }
-        }
-        principal_map.insert("attributes".into(), attrs_map.into());
-        scope.push("principal", principal_map);
-
-        // Build request map
         let mut request_map = rhai::Map::new();
         request_map.insert("method".into(), request_method.to_string().into());
         request_map.insert("path".into(), request_path.to_string().into());
+
+        let mut scope = rhai::Scope::new();
+        scope.push("principal", principal_map);
         scope.push("request", request_map);
 
-        // Push helper variables for simple role/scope checks
-        let roles_vec = principal.roles.clone();
-        let scopes_vec = principal.scopes.clone();
-        scope.push("_roles", roles_vec);
-        scope.push("_scopes", scopes_vec);
-
-        // Wrap the rule with helper function definitions
-        let wrapped_rule = format!(
-            r"
-            fn has_role(role) {{ _roles.contains(role) }}
-            fn has_scope(s) {{ _scopes.contains(s) }}
-            fn has_any_role(roles) {{ roles.some(|r| _roles.contains(r)) }}
-            fn has_all_roles(roles) {{ roles.all(|r| _roles.contains(r)) }}
-            {rule}
-            "
-        );
-
-        match self
-            .rhai_engine
-            .eval_with_scope::<rhai::Dynamic>(&mut scope, &wrapped_rule)
-        {
-            Ok(result) => {
-                let allowed = result.as_bool().unwrap_or(false);
-                if allowed {
-                    Ok(AuthzDecision::Allow)
-                } else {
-                    Ok(AuthzDecision::Deny(
-                        "Authz rule evaluated to false".to_string(),
-                    ))
-                }
-            }
-            Err(e) => {
+        self.rule_engine(principal)
+            .eval_with_scope::<rhai::Dynamic>(&mut scope, rule)
+            .map_err(|e| e.to_string())
+            .and_then(|result| {
+                result
+                    .as_bool()
+                    .map_err(|kind| format!("expected a boolean, got {kind}"))
+            })
+            .map_err(|e| {
                 warn!(rule = %rule, error = %e, "Rhai authz rule evaluation error");
-                Ok(AuthzDecision::Deny(format!("Authz rule error: {e}")))
-            }
-        }
+                format!("Authz rule error: {e}")
+            })
+    }
+
+    /// An engine whose role and scope helpers answer for `principal`.
+    ///
+    /// The helpers are native functions: a function defined in the script would
+    /// not see the variables around it, and would count towards the limits set
+    /// for the rule. They hold the principal's roles and scopes, hence an engine
+    /// per evaluation. That is cheap, since the standard functions are shared.
+    fn rule_engine(&self, principal: &Principal) -> rhai::Engine {
+        let mut engine = rhai::Engine::new_raw();
+        engine.register_global_module(self.rhai_std.clone());
+        engine.set_max_expr_depths(25, 10);
+        engine.set_max_operations(10_000);
+        engine.set_max_string_size(4096);
+        engine.set_max_array_size(10_000);
+        engine.set_max_map_size(10_000);
+        // A misspelled field must not read as "no value", which would quietly
+        // turn off a `deny` rule.
+        engine.set_fail_on_invalid_map_property(true);
+
+        let roles: Arc<[String]> = principal.roles.clone().into();
+        let scopes: Arc<[String]> = principal.scopes.clone().into();
+
+        let held = roles.clone();
+        engine.register_fn("has_role", move |role: &str| holds(&held, role));
+        engine.register_fn("has_scope", move |scope: &str| holds(&scopes, scope));
+        let held = roles.clone();
+        engine.register_fn("has_any_role", move |wanted: rhai::Array| {
+            wanted.iter().any(|role| holds_dynamic(&held, role))
+        });
+        engine.register_fn("has_all_roles", move |wanted: rhai::Array| {
+            wanted.iter().all(|role| holds_dynamic(&roles, role))
+        });
+        engine
+    }
+}
+
+fn holds(held: &[String], wanted: &str) -> bool {
+    held.iter().any(|h| h == wanted)
+}
+
+/// An element that is not a string is a role nobody holds.
+fn holds_dynamic(held: &[String], wanted: &rhai::Dynamic) -> bool {
+    wanted
+        .as_immutable_string_ref()
+        .is_ok_and(|wanted| holds(held, &wanted))
+}
+
+fn string_array(values: &[String]) -> rhai::Dynamic {
+    values
+        .iter()
+        .map(|v| rhai::Dynamic::from(v.clone()))
+        .collect::<rhai::Array>()
+        .into()
+}
+
+/// A claim as the Rhai value of the same type (`null` is `()`).
+fn json_to_rhai(value: &serde_json::Value) -> rhai::Dynamic {
+    use serde_json::Value;
+    match value {
+        Value::Null => rhai::Dynamic::UNIT,
+        Value::Bool(b) => (*b).into(),
+        Value::Number(n) => match (n.as_i64(), n.as_f64()) {
+            (Some(i), _) => i.into(),
+            (None, Some(f)) => f.into(),
+            (None, None) => rhai::Dynamic::UNIT,
+        },
+        Value::String(s) => s.clone().into(),
+        Value::Array(items) => items
+            .iter()
+            .map(json_to_rhai)
+            .collect::<rhai::Array>()
+            .into(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(k, v)| (k.into(), json_to_rhai(v)))
+            .collect::<rhai::Map>()
+            .into(),
     }
 }

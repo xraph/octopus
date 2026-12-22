@@ -1158,6 +1158,11 @@
           "description": "Optional human-readable description of what this rule enforces",
           "examples": ["Ensures only admin users can access management endpoints"]
         },
+        "engine": {
+          "type": "string",
+          "description": "Engine for this rule, instead of the one set for authz",
+          "enum": ["rhai", "opa", "both"]
+        },
         "rule": {
           "type": "string",
           "description": "Authorization rule expression (Rhai script or OPA policy path depending on engine)",
@@ -1165,9 +1170,9 @@
         },
         "action": {
           "type": "string",
-          "description": "Action to take when the rule expression evaluates to true",
+          "description": "allow: the Rhai expression must be true, or the request is refused. deny: the request is refused when it is true.",
           "enum": ["allow", "deny"],
-          "default": "deny"
+          "default": "allow"
         }
       },
       "additionalProperties": false

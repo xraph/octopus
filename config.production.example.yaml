@@ -96,7 +96,9 @@ auth:
     engine: rhai
     global_rules:
       - name: "block-suspended"
-        rule: '!principal.attributes.contains("suspended")'
+        # Refuses the request when true. Attributes come from `introspection`
+        # providers; other callers have no "suspended" attribute and pass.
+        rule: 'principal.attributes.get("suspended") == true'
         action: deny
 
 # ============================================================================

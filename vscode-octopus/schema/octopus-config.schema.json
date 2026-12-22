@@ -915,7 +915,7 @@
         "rule": { "type": "string", "description": "Rule expression (Rhai script or OPA policy path)" },
         "action": {
           "type": "string",
-          "description": "Action when rule matches",
+          "description": "allow: the Rhai expression must be true, or the request is refused. deny: the request is refused when it is true.",
           "enum": ["allow", "deny"],
           "default": "allow"
         }

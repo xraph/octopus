@@ -211,6 +211,7 @@ auth:
     engine: both
     global_rules:
       - name: deny-internal
+        engine: rhai
         rule: 'request.path.starts_with("/internal")'
         action: deny
     opa:
@@ -234,7 +235,7 @@ auth:
 | `description` | string | none | Optional description. |
 | `engine` | string | inherits | Override engine for this rule (`rhai`, `opa`, or `both`). |
 | `rule` | string | — | Rhai expression or OPA policy path. **Required.** |
-| `action` | string | `allow` | Action when the rule matches: `allow` or `deny`. |
+| `action` | string | `allow` | `allow`: the Rhai expression must be true. `deny`: the request is refused when it is true. See [Authorization](/docs/security/authorization#a-global-rule). |
 
 **`opa` object (`OpaConfig`):**
 

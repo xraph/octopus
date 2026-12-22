@@ -19,6 +19,9 @@ const ROUTES: &str = r#"  - {path: /open, methods: [GET, OPTIONS], upstream: up}
   - {path: /role, methods: [GET, OPTIONS], upstream: up, require_roles: [api_consumer]}
   - {path: /scope, methods: [GET], upstream: up, require_scopes: [read]}
   - {path: /rule, methods: [GET], upstream: up, authz_rule: 'request.method == "GET"'}
+  - {path: /rule/scope, methods: [GET, POST], upstream: up, authz_rule: 'has_scope("read") && request.method == "GET"'}
+  - {path: /rule/role, methods: [GET], upstream: up, authz_rule: 'has_role("admin")'}
+  - {path: /rule/broken, methods: [GET], upstream: up, authz_rule: 'has_role('}
   - {path: /staff, methods: [GET], upstream: up, require_roles: [admin]}
   - {path: /public, methods: [GET], upstream: up, skip_auth: true, require_roles: [admin]}
   - {path: /skipped/page, methods: [GET], upstream: up, require_roles: [admin]}
@@ -142,6 +145,37 @@ async fn a_valid_caller_is_let_through_or_refused_by_its_roles_and_scopes() {
             ("/open", "wrong-key", 401),
         ]
     );
+    gw.stop().await;
+}
+
+/// A route's `authz_rule` decides between valid callers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_authz_rule_lets_the_callers_it_describes_through() {
+    let (upstream, gw) = start(AUTH).await;
+    let mut statuses = Vec::new();
+    for (method, path, key) in [
+        (Method::GET, "/rule", "plain-key"),
+        (Method::GET, "/rule/scope", "reader-key"),
+        (Method::GET, "/rule/scope", "plain-key"),
+        (Method::POST, "/rule/scope", "reader-key"),
+        (Method::GET, "/rule/role", "reader-key"),
+        (Method::GET, "/rule/broken", "reader-key"),
+    ] {
+        let (status, _) = send(&gw, method.clone(), path, Some(key), &[]).await;
+        statuses.push((method, path, key, status));
+    }
+    assert_eq!(
+        statuses,
+        [
+            (Method::GET, "/rule", "plain-key", 200),
+            (Method::GET, "/rule/scope", "reader-key", 200),
+            (Method::GET, "/rule/scope", "plain-key", 403),
+            (Method::POST, "/rule/scope", "reader-key", 403),
+            (Method::GET, "/rule/role", "reader-key", 403),
+            (Method::GET, "/rule/broken", "reader-key", 403),
+        ]
+    );
+    assert_eq!(upstream.hits(), 2, "only the allowed requests go upstream");
     gw.stop().await;
 }
 
