@@ -254,6 +254,12 @@ impl Http3Listener {
             .map_err(|e| Error::Runtime(format!("QUIC endpoint has no local address: {e}")))
     }
 
+    /// A handle that outlives [`serve`](Self::serve), for counting the open
+    /// connections.
+    pub fn connections(&self) -> Http3Connections {
+        Http3Connections(self.endpoint.clone())
+    }
+
     /// Accept QUIC connections until the endpoint is closed, dispatching every
     /// request to `handler`.
     pub async fn serve<H: H3Handler>(self, handler: Arc<H>)
@@ -274,6 +280,17 @@ impl Http3Listener {
                 }
             });
         }
+    }
+}
+
+/// The open connections of an [`Http3Listener`].
+#[derive(Clone, Debug)]
+pub struct Http3Connections(quinn::Endpoint);
+
+impl Http3Connections {
+    /// How many QUIC connections are open.
+    pub fn open(&self) -> usize {
+        self.0.open_connections()
     }
 }
 

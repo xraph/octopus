@@ -123,6 +123,14 @@ fn free_udp_port() -> u16 {
 /// buffer threshold, routing `POST /upload` to `upstream`. Returns the
 /// gateway, its QUIC address, and the temp dir holding the certificate.
 async fn start_gateway(upstream: SocketAddr) -> (Gateway, SocketAddr, tempfile::TempDir) {
+    start_gateway_draining(upstream, "1s").await
+}
+
+/// [`start_gateway`] with a `shutdown_timeout` other than one second.
+async fn start_gateway_draining(
+    upstream: SocketAddr,
+    shutdown_timeout: &str,
+) -> (Gateway, SocketAddr, tempfile::TempDir) {
     let _ = rustls::crypto::ring::default_provider().install_default();
     let dir = tempfile::tempdir().unwrap();
     let cert = dir.path().join("cert.pem");
@@ -135,8 +143,9 @@ async fn start_gateway(upstream: SocketAddr) -> (Gateway, SocketAddr, tempfile::
         cert.display(),
         key.display()
     );
-    let gw = Gateway::start(
+    let gw = Gateway::start_draining(
         upstream,
+        shutdown_timeout,
         &extra,
         "  - {path: /upload, upstream: up, methods: [POST]}",
     )
@@ -298,4 +307,27 @@ async fn http3_request_trailers_reach_the_upstream() {
         assert_eq!(trailers.get("x-checksum").unwrap(), "c0ffee");
     }
     gw.stop().await;
+}
+
+/// An HTTP/3 connection a client keeps open after its request does not hold
+/// the gateway for the whole `shutdown_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_idle_http3_connection_does_not_hold_up_a_shutdown() {
+    let _serial = SERIAL.lock().await;
+    let upstream = spawn_upstream().await;
+    let (gw, quic, _dir) = start_gateway_draining(upstream.addr(), "20s").await;
+    let endpoint = client_endpoint();
+    let conn = endpoint.connect(quic, "localhost").unwrap().await.unwrap();
+    let (_driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(conn))
+        .await
+        .unwrap();
+    let req = Request::post("https://localhost/upload").body(()).unwrap();
+    let mut stream = send_request.send_request(req).await.unwrap();
+    stream.finish().await.unwrap();
+    let resp = stream.recv_response().await.expect("a response");
+    assert_eq!(resp.status(), StatusCode::OK);
+    while let Ok(Some(_)) = stream.recv_data().await {}
+
+    gw.begin_shutdown();
+    gw.stopped(std::time::Duration::from_secs(3)).await;
 }
