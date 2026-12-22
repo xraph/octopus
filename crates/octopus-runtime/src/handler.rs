@@ -1654,7 +1654,7 @@ impl RequestHandler {
         // 3. Connect to upstream FIRST — fail fast with 502 if unreachable
         let config = octopus_protocols::WebSocketConfig::default();
         let upstream_stream = octopus_protocols::connect_upstream(
-            &upstream_url,
+            &connect_url,
             &forwarded_headers,
             &config,
         )
@@ -1714,6 +1714,12 @@ impl RequestHandler {
                                 u2c = stats.upstream_to_client,
                                 bytes = stats.bytes_transferred,
                                 ms = stats.duration.as_millis() as u64,
+        let connect_url = match req.uri().query() {
+            // A prefix strip can leave no path; the query needs one before it.
+            Some(query) if upstream_path.is_empty() => format!("{upstream_url}/?{query}"),
+            Some(query) => format!("{upstream_url}?{query}"),
+            None => upstream_url.clone(),
+        };
                                 "WebSocket proxy completed"
                             );
                             metrics.record_request(
