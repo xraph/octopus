@@ -1,13 +1,12 @@
 //! OIDC authentication provider with auto-discovery and JWKS refresh
 
-use crate::jwt_provider::Claims;
+use crate::jwt_provider::decode_claims;
 use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, Principal};
 use async_trait::async_trait;
 use dashmap::DashMap;
-use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use octopus_config::types::OidcProviderConfig;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -265,9 +264,7 @@ fn validate_with_keys(
         }
 
         // On decode failure, fall through to try the next key.
-        if let Ok(token_data) = decode::<Claims>(token, decoding_key, &validation) {
-            let claims = token_data.claims;
-
+        if let Ok((claims, attributes)) = decode_claims(token, decoding_key, &validation) {
             // Check required scopes
             let token_scopes: Vec<String> = claims
                 .scope
@@ -293,7 +290,7 @@ fn validate_with_keys(
                 roles: claims.roles,
                 scopes: token_scopes,
                 provider: provider_name.to_string(),
-                attributes: HashMap::new(),
+                attributes,
             }));
         }
     }

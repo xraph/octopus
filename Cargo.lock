@@ -3596,6 +3596,7 @@ dependencies = [
  "octopus-core",
  "octopus-router",
  "octopus-scripting",
+ "rcgen",
  "reqwest",
  "rhai",
  "serde",
@@ -3606,6 +3607,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "wiremock",
 ]
 
 [[package]]
@@ -4096,6 +4098,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "jsonwebtoken",
  "moka",
  "num_cpus",
  "octopus-admin",

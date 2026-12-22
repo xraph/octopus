@@ -26,7 +26,8 @@ issuer's JWKS endpoint and refreshing them in the background. Use it when your i
 4. **Required scopes.** If `required_scopes` is non-empty, the token's `scope` claim (split on
    whitespace) must contain **all** of them, or the result is **Failed**.
 5. On success the principal is built from the claims: `id` from `sub`, `name` from `name`, `roles`
-   from the `roles` claim, and `scopes` from the `scope` claim.
+   from the `roles` claim, and `scopes` from the `scope` claim. All claims are kept as its
+   [attributes](/docs/security/authorization#attributes), for authorization rules.
 
 <Callout type="info">
   The issuer used for validation comes from the **discovery document's** `issuer`, not directly from
