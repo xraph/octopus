@@ -4,30 +4,27 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
-### Security
-
-- `principal.attributes` holds the claims of the token for callers of `jwt` and `oidc` providers. It was always empty for them; only `introspection` filled it. A rule meant to block someone, such as `principal.attributes.get("suspended") == true` with `action: deny`, never matched a JWT caller and let the request through, and a rule that needed a claim refused every one. All claims of the verified token are there, with their JSON type, including `iss`, `aud` and `exp`. `forward_auth` and `mtls` callers still have no attributes.
-
-  What to check when upgrading:
-  - Rules on `principal.attributes` now decide `jwt` and `oidc` requests by the claims. One that let everyone through may refuse some, and one that refused everyone, such as `principal.attributes.level >= 3`, lets through the callers it describes.
-  - **OPA and AuthZEN now receive every claim**: OPA in `input.principal.attributes`, AuthZEN in `subject.properties` (where the gateway's own `name`, `roles` and `scopes` win over claims of the same name). A policy that reads those fields can decide differently. Both already received the token itself, in the request headers, so they can learn nothing new from this, but claims with personal data may now show up in their decision logs.
-
-### Fixed
-
-- The 4096-byte limit on strings in a Rhai rule no longer counts the text the principal came with. A caller with more than that in its roles, scopes and attributes together was refused by any rule that called a method on `principal`, such as `principal.roles.contains("admin")`.
-
 ## [0.7.0] - 2026-12-22
 
-Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, and routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off.
+Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off, and the cache of sign-ins could take one caller for another.
 
-Three things to check first, each explained below:
+Four things to check first, each explained below:
 
 - Streaming routes that are meant to be public need `skip_auth: true` when `auth.global_enforce` is on.
 - Rhai authorization rules take effect for the first time. A `deny` rule copied from the example configs must be inverted.
+- OPA and AuthZEN policies now receive the claims of JWT and OIDC tokens, and can decide differently.
 - Custom middleware that reads request bodies, the default, now reads gRPC requests into memory.
 
 ### Security
 
+- The cache of successful sign-ins (`auth.token_cache_ttl`, 60 seconds by default) could take one caller for another. It went by the `Authorization` header, or by the client certificate's name when there was none, whatever the provider had checked. Within that time after a valid request:
+  - With an `api_key` provider, or a `jwt`, `oidc` or `introspection` provider with a `header_name` of its own, a request with the same `Authorization` header (or the same certificate name and no `Authorization`) was accepted as the first caller with another key or token, a wrong one, or none.
+  - With an `mtls` provider, a request with the same `Authorization` header was accepted under the first caller's certificate name, without a certificate too.
+  - With a convention provider, a token that one tenant's identity service had accepted was accepted on the hosts of other tenants.
+  - With a `forward_auth` provider, the answer for one URL and method was reused for all others with the same `Authorization` header.
+  - A token for one provider could be passed to another whose name is the start of the first one's name.
+
+  Each provider now names everything its answer depends on, and a sign-in is reused only when all of it is equal. `api_key` and `mtls` sign-ins are no longer cached. There is nothing to configure; a `forward_auth` service gets more requests, since it is asked about each URL.
 - A route with `require_roles`, `require_scopes` or `authz_rule` now refuses a request without credentials (`401`) when `auth.global_enforce` is off. Until now the requirement was only checked for callers that sent a token: with `require_roles: [admin]`, a wrong token got `401`, a valid one without the role `403`, and no token at all reached the upstream. With `global_enforce: true` such requests were already refused.
 - The identity headers (`auth.principal_header`, `roles_header` and `scopes_header`; `X-Auth-Principal`, `X-Auth-Roles` and `X-Auth-Scopes` by default) are removed from every incoming request before authentication, on `OPTIONS`, `skip_paths` and `skip_auth` routes too. A client could send its own: they reached the upstream unchanged on requests without a principal, and a principal without roles or scopes kept whatever the client had put in those two. Spellings with `_` for `-` are removed as well, since CGI and WSGI upstreams read both as the same header.
 
@@ -37,6 +34,11 @@ Three things to check first, each explained below:
   - Naming an `auth_provider` on a route does not by itself require a token, as before. Use `global_enforce`, or a role, scope or rule.
   - If a proxy in front of Octopus sets these headers for your upstreams, use other names for one of the two.
   - A gateway with no `auth_providers` and without `global_enforce` runs no authentication layer. As before, it checks no route requirements and passes these headers on.
+- `principal.attributes` holds the claims of the token for callers of `jwt` and `oidc` providers. It was always empty for them; only `introspection` filled it. An OPA or AuthZEN policy meant to refuse callers by a claim, such as `suspended`, never saw it there and let them through. All claims of the verified token are there, with their JSON type, including `iss`, `aud` and `exp`. `forward_auth` and `mtls` callers still have no attributes.
+
+  What to check when upgrading:
+  - OPA receives every claim in `input.principal.attributes`, AuthZEN in `subject.properties` (where the gateway's own `name`, `roles` and `scopes` win over claims of the same name). A policy that reads those fields can decide differently. Both already received the token itself, in the request headers, so they can learn nothing new from this, but claims with personal data may now show up in their decision logs.
+  - Rhai rules can use the claims too, as in `principal.attributes.level >= 3`.
 - WebSocket upgrades, SSE requests and gRPC calls skipped authentication. The gateway sent them to the upstream before it looked up the route's auth settings and ran the middleware chain, so token checks, role, scope and policy rules, per-route rate limits, script plugins and the Host/SNI check never saw them. Adding `Accept: text/event-stream`, or `Upgrade: websocket`, or a `Content-Type` of `application/grpc` to a request was enough to reach a protected route with no token. All three now pass the same checks as any other request before the upstream is contacted, and still stream. Every earlier version that proxies these requests is affected; upstreams that check tokens themselves were still protected by that check.
 
   What to check when upgrading:
@@ -53,6 +55,7 @@ Three things to check first, each explained below:
 
 ### Changed
 
+- Sign-ins from a custom `AuthProviderInstance` are no longer cached unless it implements the new `cache_key`.
 - A middleware whose `needs_request_body` returns `true` (the default for custom middleware) now sees SSE and gRPC request bodies. For gRPC this reads the whole request into memory, up to `max_body_size`, so bidirectional calls need every middleware in the chain to return `false`. All middleware that `octopus serve` enables does, apart from the GraphQL layer on its own endpoint.
 - `least_connections` now balances by the requests each instance is serving. An instance's connection count was kept on a copy that the balancer never saw, and only SSE streams and WebSockets raised it, so every instance always showed 0 and every request went to the first healthy one. HTTP and gRPC requests, SSE streams and WebSockets now all count, from the moment the instance is picked until the response body ends or is dropped, or the socket closes. A request the proxy retries counts once, and a response the gateway reads into memory stops counting when it has been read. Between instances with equal counts the first one still wins, so a gateway that serves one request at a time keeps using it.
 - `active_connections` on an upstream instance in the admin API now shows those requests, for the same reason. It was always 0.
@@ -80,7 +83,7 @@ Three things to check first, each explained below:
   - `action` does not change the decision of an external engine. As before, when OPA or AuthZEN decides a global rule, a refusal is a refusal for both actions.
   - With `engine: opa` or `both` and an `opa` block, global rules without an `engine` of their own go to OPA, as before. Set `engine: rhai` on the ones meant for Rhai.
 - `principal.attributes` in Rhai rules keeps the JSON type of each claim, so `email_verified == true` and `level >= 3` work. Everything but strings was turned into text.
-- Rhai rules can build arrays and maps of at most 10,000 elements. Without a limit, a rule that doubles an array could use up the gateway's memory before it reached the limit on operations.
+- Rhai rules can build arrays and maps of at most 10,000 elements. Without a limit, a rule that doubles an array could use up the gateway's memory before it reached the limit on operations. The limit of 4096 bytes on strings does not count the text in `principal`, so long claims do not make a rule fail.
 - The JSON schema in `schema/` accepts `engine` on a global rule and gives the default of `action` as `allow`, which is what the gateway uses.
 - The Docker commands in the README and the docs named the image `ghcr.io/xraph/octopus:0.6.0`, which was never published, so pulling it failed. They name this release now.
 

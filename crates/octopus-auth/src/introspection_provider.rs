@@ -5,7 +5,7 @@
 //! This is the standards-based way to plug an external identity service (e.g.
 //! authsome's `/v1/introspect`) into the gateway's auth registry.
 
-use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, Principal};
+use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, CacheKey, Principal};
 use async_trait::async_trait;
 use octopus_config::types::IntrospectionProviderConfig;
 use std::collections::HashMap;
@@ -161,6 +161,11 @@ impl AuthProviderInstance for IntrospectionProvider {
 
     fn provider_type(&self) -> &'static str {
         "introspection"
+    }
+
+    fn cache_key(&self, req: &AuthRequest<'_>) -> Option<CacheKey> {
+        self.extract_token(req)
+            .map(|token| CacheKey::new().part(token))
     }
 }
 

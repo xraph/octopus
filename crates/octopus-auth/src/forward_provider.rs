@@ -1,6 +1,6 @@
 //! Forward authentication provider - delegates to external auth service
 
-use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, Principal};
+use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, CacheKey, Principal};
 use async_trait::async_trait;
 use octopus_config::types::ForwardAuthProviderConfig;
 use std::collections::HashMap;
@@ -25,6 +25,17 @@ impl ForwardAuthProvider {
             client,
         })
     }
+
+    /// The headers of `req` that the auth service gets to see.
+    fn forwarded_headers<'a>(
+        &'a self,
+        req: &'a AuthRequest<'_>,
+    ) -> impl Iterator<Item = (&'a str, &'a str)> {
+        self.config.forward_headers.iter().filter_map(|name| {
+            let value = req.headers.get(name.as_str())?.to_str().ok()?;
+            Some((name.as_str(), value))
+        })
+    }
 }
 
 #[async_trait]
@@ -34,12 +45,8 @@ impl AuthProviderInstance for ForwardAuthProvider {
         let mut builder = self.client.get(&self.config.endpoint);
 
         // Forward configured headers
-        for header_name in &self.config.forward_headers {
-            if let Some(value) = req.headers.get(header_name.as_str()) {
-                if let Ok(v) = value.to_str() {
-                    builder = builder.header(header_name, v);
-                }
-            }
+        for (name, value) in self.forwarded_headers(req) {
+            builder = builder.header(name, value);
         }
 
         // Add original request info
@@ -103,5 +110,20 @@ impl AuthProviderInstance for ForwardAuthProvider {
 
     fn provider_type(&self) -> &'static str {
         "forward_auth"
+    }
+
+    /// The auth service may go by anything it is sent: the method, the URL and
+    /// the forwarded headers. Without an `Authorization` header it is asked
+    /// every time, so a session it ends by cookie ends at once.
+    fn cache_key(&self, req: &AuthRequest<'_>) -> Option<CacheKey> {
+        self.forwarded_headers(req)
+            .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))?;
+        let key = CacheKey::new()
+            .part(req.method.as_str())
+            .part(req.uri.to_string());
+        Some(
+            self.forwarded_headers(req)
+                .fold(key, |key, (name, value)| key.part(name).part(value)),
+        )
     }
 }

@@ -2,9 +2,10 @@
 
 use async_trait::async_trait;
 use dashmap::DashMap;
+use sha2::{Digest, Sha256};
 use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Authenticated principal identity
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -56,15 +57,55 @@ pub trait AuthProviderInstance: Send + Sync + fmt::Debug {
     fn name(&self) -> &str;
     /// Provider type (jwt, oidc, api_key, forward_auth, mtls)
     fn provider_type(&self) -> &str;
+    /// Everything in `req` that [`authenticate`](Self::authenticate) goes by.
+    ///
+    /// A successful sign-in is reused, for `auth.token_cache_ttl`, for every
+    /// later request with an equal key, without asking the provider. Leaving
+    /// out something the answer depends on therefore lets one caller pass as
+    /// another. `None`, the default, asks the provider every time.
+    fn cache_key(&self, _req: &AuthRequest<'_>) -> Option<CacheKey> {
+        None
+    }
 }
+
+/// What a provider's answer depends on, as a hash: credentials are not kept in
+/// the cache. Each part is hashed with its length, so parts cannot run into
+/// each other.
+#[derive(Debug, Clone, Default)]
+pub struct CacheKey(Sha256);
+
+impl CacheKey {
+    /// A key with no parts yet
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Add a part
+    #[must_use]
+    pub fn part(mut self, part: impl AsRef<[u8]>) -> Self {
+        let part = part.as_ref();
+        self.0.update((part.len() as u64).to_be_bytes());
+        self.0.update(part);
+        self
+    }
+
+    fn finish(self) -> [u8; 32] {
+        self.0.finalize().into()
+    }
+}
+
+/// How many sign-ins are remembered at most. A `forward_auth` provider has one
+/// for each URL a caller requests, so their number needs a limit.
+const TOKEN_CACHE_CAPACITY: u64 = 100_000;
 
 /// Registry of named auth providers with token caching
 #[derive(Debug)]
 pub struct AuthProviderRegistry {
     providers: DashMap<String, Arc<dyn AuthProviderInstance>>,
     default_provider: Option<String>,
-    token_cache: DashMap<String, (Principal, Instant)>,
-    cache_ttl: Duration,
+    /// Successful sign-ins; `None` when the TTL is zero.
+    token_cache: Option<moka::sync::Cache<[u8; 32], Principal>>,
 }
 
 impl AuthProviderRegistry {
@@ -74,8 +115,12 @@ impl AuthProviderRegistry {
         Self {
             providers: DashMap::new(),
             default_provider,
-            token_cache: DashMap::new(),
-            cache_ttl,
+            token_cache: (!cache_ttl.is_zero()).then(|| {
+                moka::sync::Cache::builder()
+                    .max_capacity(TOKEN_CACHE_CAPACITY)
+                    .time_to_live(cache_ttl)
+                    .build()
+            }),
         }
     }
 
@@ -102,78 +147,48 @@ impl AuthProviderRegistry {
         self.providers.iter().map(|e| e.key().clone()).collect()
     }
 
-    /// Authenticate using a specific provider, with caching
+    /// Authenticate using a specific provider, reusing a sign-in it already
+    /// accepted for an equal [`cache_key`](AuthProviderInstance::cache_key)
     pub async fn authenticate(
         &self,
         provider_name: &str,
         req: &AuthRequest<'_>,
     ) -> anyhow::Result<AuthResult> {
-        // Build a cache key from the provider name + auth header value
-        let cache_key = self.build_cache_key(provider_name, req);
-
-        // Check cache
-        if let Some(cache_key) = &cache_key {
-            if let Some(entry) = self.token_cache.get(cache_key) {
-                let (principal, cached_at) = entry.value();
-                if cached_at.elapsed() < self.cache_ttl {
-                    return Ok(AuthResult::Authenticated(principal.clone()));
-                }
-                // Expired - remove
-                drop(entry);
-                self.token_cache.remove(cache_key);
-            }
-        }
-
-        // Authenticate
         let provider = self
-            .providers
             .get(provider_name)
             .ok_or_else(|| anyhow::anyhow!("Auth provider '{provider_name}' not found"))?;
 
-        let result = provider.authenticate(req).await?;
-
-        // Cache successful auth
-        if let AuthResult::Authenticated(ref principal) = result {
-            if let Some(cache_key) = cache_key {
-                self.token_cache
-                    .insert(cache_key, (principal.clone(), Instant::now()));
+        let cached = self.token_cache.as_ref().and_then(|cache| {
+            let key = provider.cache_key(req)?.part(provider_name).finish();
+            Some((cache, key))
+        });
+        if let Some((cache, key)) = &cached {
+            if let Some(principal) = cache.get(key) {
+                return Ok(AuthResult::Authenticated(principal));
             }
         }
 
+        let result = provider.authenticate(req).await?;
+        if let (Some((cache, key)), AuthResult::Authenticated(principal)) = (cached, &result) {
+            cache.insert(key, principal.clone());
+        }
         Ok(result)
     }
 
-    /// Build cache key from provider name and request auth header
-    fn build_cache_key(&self, provider_name: &str, req: &AuthRequest<'_>) -> Option<String> {
-        // Use the Authorization header value as part of the cache key
-        if let Some(auth) = req.headers.get(http::header::AUTHORIZATION) {
-            if let Ok(value) = auth.to_str() {
-                // Hash the token to keep cache keys manageable
-                use sha2::{Digest, Sha256};
-                let mut hasher = Sha256::new();
-                hasher.update(provider_name.as_bytes());
-                hasher.update(value.as_bytes());
-                let hash = hasher.finalize();
-                return Some(format!("{hash:x}"));
-            }
-        }
-        // For API key in custom header or mTLS, use those values
-        if let Some(cn) = req.tls_client_cn {
-            return Some(format!("mtls:{provider_name}:{cn}"));
-        }
-        None
-    }
-
-    /// Cleanup expired cache entries
+    /// Drop expired cache entries now rather than as the cache is used
     pub fn cleanup_cache(&self) {
-        self.token_cache
-            .retain(|_, (_, cached_at)| cached_at.elapsed() < self.cache_ttl);
+        if let Some(cache) = &self.token_cache {
+            cache.run_pending_tasks();
+        }
     }
 
     /// Number of cached entries
     #[must_use]
     pub fn cache_size(&self) -> usize {
-        self.token_cache.len()
+        self.cleanup_cache();
+        self.token_cache
+            .as_ref()
+            .map_or(0, |cache| cache.entry_count() as usize)
     }
 
     /// Number of registered providers

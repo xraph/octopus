@@ -146,7 +146,7 @@ auth_providers:
 | `forward_headers` | array of string | `[Authorization, Cookie, X-Forwarded-For]` | Headers forwarded to the auth service. |
 | `response_headers` | array of string | `[X-Auth-Subject, X-Auth-Role, X-Auth-Scopes]` | Headers copied from the auth response onto the upstream request. |
 | `timeout` | duration | `5s` | Auth service timeout. |
-| `cache_ttl` | duration | none | Cache auth responses by token hash for this duration. |
+| `cache_ttl` | duration | none | Not used. `auth.token_cache_ttl` applies, see [token caching](/docs/security/authentication#token-caching). |
 
 </div>
 
