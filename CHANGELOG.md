@@ -4,6 +4,18 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Security
+
+- `principal.attributes` holds the claims of the token for callers of `jwt` and `oidc` providers. It was always empty for them; only `introspection` filled it. A rule meant to block someone, such as `principal.attributes.get("suspended") == true` with `action: deny`, never matched a JWT caller and let the request through, and a rule that needed a claim refused every one. All claims of the verified token are there, with their JSON type, including `iss`, `aud` and `exp`. `forward_auth` and `mtls` callers still have no attributes.
+
+  What to check when upgrading:
+  - Rules on `principal.attributes` now decide `jwt` and `oidc` requests by the claims. One that let everyone through may refuse some, and one that refused everyone, such as `principal.attributes.level >= 3`, lets through the callers it describes.
+  - **OPA and AuthZEN now receive every claim**: OPA in `input.principal.attributes`, AuthZEN in `subject.properties` (where the gateway's own `name`, `roles` and `scopes` win over claims of the same name). A policy that reads those fields can decide differently. Both already received the token itself, in the request headers, so they can learn nothing new from this, but claims with personal data may now show up in their decision logs.
+
+### Fixed
+
+- The 4096-byte limit on strings in a Rhai rule no longer counts the text the principal came with. A caller with more than that in its roles, scopes and attributes together was refused by any rule that called a method on `principal`, such as `principal.roles.contains("admin")`.
+
 ## [0.7.0] - 2026-12-22
 
 Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, and routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off.

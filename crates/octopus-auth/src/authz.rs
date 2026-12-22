@@ -230,16 +230,18 @@ impl AuthzEvaluator {
             .map(|(k, v)| (k.into(), json_to_rhai(v)))
             .collect();
         principal_map.insert("attributes".into(), attributes.into());
+        let principal_map = rhai::Dynamic::from(principal_map);
+        let given_text = text_len(&principal_map);
 
         let mut request_map = rhai::Map::new();
         request_map.insert("method".into(), request_method.to_string().into());
         request_map.insert("path".into(), request_path.to_string().into());
 
         let mut scope = rhai::Scope::new();
-        scope.push("principal", principal_map);
+        scope.push_dynamic("principal", principal_map);
         scope.push("request", request_map);
 
-        self.rule_engine(principal)
+        self.rule_engine(principal, given_text)
             .eval_with_scope::<rhai::Dynamic>(&mut scope, rule)
             .map_err(|e| e.to_string())
             .and_then(|result| {
@@ -259,12 +261,16 @@ impl AuthzEvaluator {
     /// not see the variables around it, and would count towards the limits set
     /// for the rule. They hold the principal's roles and scopes, hence an engine
     /// per evaluation. That is cheap, since the standard functions are shared.
-    fn rule_engine(&self, principal: &Principal) -> rhai::Engine {
+    ///
+    /// Rhai counts all the text in a map each time a rule calls a method on it
+    /// or on something in it. `given_text`, the text in `principal`, comes on
+    /// top of the limit, or a token with long claims would make rules fail.
+    fn rule_engine(&self, principal: &Principal, given_text: usize) -> rhai::Engine {
         let mut engine = rhai::Engine::new_raw();
         engine.register_global_module(self.rhai_std.clone());
         engine.set_max_expr_depths(25, 10);
         engine.set_max_operations(10_000);
-        engine.set_max_string_size(4096);
+        engine.set_max_string_size(4096 + given_text);
         engine.set_max_array_size(10_000);
         engine.set_max_map_size(10_000);
         // A misspelled field must not read as "no value", which would quietly
@@ -305,6 +311,20 @@ fn string_array(values: &[String]) -> rhai::Dynamic {
         .map(|v| rhai::Dynamic::from(v.clone()))
         .collect::<rhai::Array>()
         .into()
+}
+
+/// Bytes of text in a value, including the values inside it, as Rhai counts
+/// them for its limit on strings.
+fn text_len(value: &rhai::Dynamic) -> usize {
+    if let Ok(text) = value.as_immutable_string_ref() {
+        text.len()
+    } else if let Ok(items) = value.as_array_ref() {
+        items.iter().map(text_len).sum()
+    } else if let Ok(fields) = value.as_map_ref() {
+        fields.values().map(text_len).sum()
+    } else {
+        0
+    }
 }
 
 /// A claim as the Rhai value of the same type (`null` is `()`).

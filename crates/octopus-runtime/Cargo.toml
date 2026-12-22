@@ -76,6 +76,8 @@ chrono.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros", "rt-multi-thread"] }
 wiremock.workspace = true
 tempfile.workspace = true
+# Signs the tokens of the authorization tests
+jsonwebtoken.workspace = true
 # HTTP/3 client for the QUIC request body tests
 quinn.workspace = true
 h3.workspace = true

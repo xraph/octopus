@@ -59,6 +59,36 @@ routes:
     require_scopes: ["write"]                # all-of
 ```
 
+## Attributes
+
+`principal.attributes` holds what else the provider knows about the caller:
+
+| Provider | Attributes |
+| --- | --- |
+| `jwt`, `oidc` | Every claim of the verified token, including `iss`, `aud`, `exp` and the ones the principal is built from. |
+| `introspection` | Every field of the introspection response, except `active`. |
+| `api_key` | `rate_limit`, if the key has one. |
+| `forward_auth`, `mtls` | None. |
+
+Rhai rules, OPA and AuthZEN all receive them. For example, this refuses a caller whose token says
+`"suspended": true`:
+
+```yaml
+auth:
+  authz:
+    global_rules:
+      - name: block-suspended
+        rule: 'principal.attributes.get("suspended") == true'
+        action: deny
+```
+
+<Callout type="warn">
+  A claim says what was true when the token was issued. Someone suspended after that passes the rule
+  above until they get a new token. Use short-lived tokens, or the `introspection` provider, when a
+  change has to take effect sooner. Check too that your identity provider does not let users edit the
+  claim themselves, as some do for profile fields.
+</Callout>
+
 ## Rhai rules
 
 A route's `authz_rule` evaluates to a boolean: **true means allow, false means deny**. Global rules
@@ -66,14 +96,15 @@ can turn that around with [`action: deny`](#a-global-rule). If evaluation errors
 a non-boolean result), the request is **denied**, whatever the rule's action. The engine is sandboxed
 with limits — max expression depth 25/10, max 10,000 operations, max string size 4096 bytes, and max
 10,000 elements in an array or map — so a runaway script is denied rather than hanging the request.
+The principal's own text does not count towards the string limit, so a token with long claims does not
+make a rule fail.
 
 Rules run with these variables and helper functions in scope:
 
 - `principal` — a map with `id`, `name`, `roles` (array), `scopes` (array), and `attributes` (map).
   Attributes keep their JSON type: `principal.attributes.email_verified == true` compares booleans.
-  `introspection` providers put the claims of the response there, `api_key` sets `rate_limit`, and the
-  other providers leave the map empty. A field that does not exist is an error, so a misspelled name
-  denies. For an attribute that only some callers have, use `principal.attributes.get("x")`, which is
+  What they hold depends on the provider, see [Attributes](#attributes). A field that does not exist
+  is an error, so a misspelled name denies. For an attribute that only some callers have, use `principal.attributes.get("x")`, which is
   `()` when `x` is missing, or `principal.attributes.contains("x")`.
 - `request` — a map with `method` and `path`.
 - `has_role(role)` — true if the principal has `role`.
@@ -145,7 +176,7 @@ a missing result) denies.
 
 The `input.input` document sent to OPA contains:
 
-- `principal` — `id`, `name`, `roles`, `scopes`, `attributes`.
+- `principal` — `id`, `name`, `roles`, `scopes`, [`attributes`](#attributes).
 - `request` — `method`, `path`, and the request `headers`.
 - `route` — `upstream`, `path`, and route `metadata`.
 

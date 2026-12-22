@@ -23,7 +23,9 @@ runtime key rotation via JWKS. For automatic discovery and JWKS refresh, use the
    the `aud` claim must match.
 4. On success, the principal is built from the claims: `id` from `sub`, `name` from the `name`
    claim, `roles` from the `roles` claim, and `scopes` from splitting the `scope` claim on
-   whitespace. A verification error yields **Failed**.
+   whitespace. All claims are kept as its
+   [attributes](/docs/security/authorization#attributes), for authorization rules. A verification
+   error yields **Failed**.
 
 <Callout type="info">
   Roles and scopes come from custom `roles` and `scope` claims on the token. A standard token
