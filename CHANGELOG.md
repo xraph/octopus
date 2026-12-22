@@ -4,6 +4,16 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-22
+
+Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, and routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off.
+
+Three things to check first, each explained below:
+
+- Streaming routes that are meant to be public need `skip_auth: true` when `auth.global_enforce` is on.
+- Rhai authorization rules take effect for the first time. A `deny` rule copied from the example configs must be inverted.
+- Custom middleware that reads request bodies, the default, now reads gRPC requests into memory.
+
 ### Security
 
 - A route with `require_roles`, `require_scopes` or `authz_rule` now refuses a request without credentials (`401`) when `auth.global_enforce` is off. Until now the requirement was only checked for callers that sent a token: with `require_roles: [admin]`, a wrong token got `401`, a valid one without the role `403`, and no token at all reached the upstream. With `global_enforce: true` such requests were already refused.
@@ -59,6 +69,12 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 - `principal.attributes` in Rhai rules keeps the JSON type of each claim, so `email_verified == true` and `level >= 3` work. Everything but strings was turned into text.
 - Rhai rules can build arrays and maps of at most 10,000 elements. Without a limit, a rule that doubles an array could use up the gateway's memory before it reached the limit on operations.
 - The JSON schema in `schema/` accepts `engine` on a global rule and gives the default of `action` as `allow`, which is what the gateway uses.
+- The Docker commands in the README and the docs named the image `ghcr.io/xraph/octopus:0.6.0`, which was never published, so pulling it failed. They name this release now.
+
+## [0.6.3] - 2026-12-09
+
+### Fixed
+
 - Streamed responses had no CORS headers. SSE and gRPC-web requests are proxied before the middleware chain runs, and the CORS layer lives in that chain, so a browser refused every streamed response from another origin (an `EventSource` or a `fetch` with `Accept: text/event-stream`) while ordinary JSON requests through the same route worked. The handler now applies the same CORS policy to those responses: the route's override when it has one, the virtual gateway's for an unmatched host, otherwise the global `cors` policy. WebSocket upgrades are unchanged, since browsers do not apply CORS to them.
 - A gateway taking FARP push registrations held far more memory than its routes need, and more after every service restart. With four forge services pushing about 1,800 routes, a fresh gateway at 3 MiB grew to 382 MiB after one round of registrations and 662 MiB after 24, in the release image on glibc; it now settles near 95 MiB. Three causes:
   - Every pushed manifest was also copied into the farp crate's in-memory registry, keyed by instance id, and never removed: a restarted service registers under a new id, and deregistration deleted ids that were never stored (`<service>-<version>`, `<instance>-deregister`). Re-registering now drops the replaced instance and deregistration deletes the real id, so the copy holds one manifest per service.
