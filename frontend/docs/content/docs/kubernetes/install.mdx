@@ -66,9 +66,8 @@ The gateway configuration lives in the `octopus-config` `ConfigMap` and is mount
 `/etc/octopus/config.yaml`. Edit it to add upstreams, routes, plugins, and auth.
 
 The manifest runs `ghcr.io/xraph/octopus:0.7.0`. Octopus publishes `0.7.0`, `0.7` and
-`sha-<7 hex>` tags and no `latest` (the old `latest` on ghcr is frozen at 0.4.1 and will not move
-again). To pin the image by digest instead of by tag, download the release asset and use the index
-digest it lists:
+`sha-<7 hex>` tags, and a `latest` that moves to each new release, so don't deploy that one. To pin the
+image by digest instead of by tag, download the release asset and use the index digest it lists:
 
 ```bash
 gh release download v0.7.0 --repo xraph/octopus --pattern octopus-image-digests.json

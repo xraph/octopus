@@ -150,6 +150,18 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
+      - name: Decide whether latest moves
+        id: latest
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Only the highest stable version may move `latest`.
+          tags="$(git ls-remote --tags --refs origin)"
+          move="$(bash scripts/is-latest-release.sh "$RELEASE_TAG" <<< "$tags")"
+          echo "move=${move}" >> "$GITHUB_OUTPUT"
+          echo "Move latest to ${RELEASE_TAG}: ${move}"
+
       - name: Docker metadata (tags)
         id: meta
         uses: docker/metadata-action@v5
@@ -162,7 +174,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=sha
           flavor: |
-            latest=false
+            latest=${{ steps.latest.outputs.move }}
 
       - name: Create and push manifest list
         working-directory: ${{ runner.temp }}/digests
