@@ -4,6 +4,12 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Changed
+
+- The image's `latest` tag follows releases again. It moved from 0.4.1 to 0.7.0 on 2026-12-22, although the 0.5.0 notes said it would not move again. It was still what `docker pull ghcr.io/xraph/octopus` fetched, and 0.4.1 lacks the security fixes since. From now on each release moves it, except pre-releases and patches to an older minor line.
+
+  What to check: if you pull `latest`, your next pull goes from 0.4.1 to 0.7.0, with the breaking changes of every release between them. Name `0.4.1` to stay where you are, or read the notes below from 0.5.0 on before you pull.
+
 ## [0.7.0] - 2026-12-22
 
 Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off, and the cache of sign-ins could take one caller for another.

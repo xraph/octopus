@@ -69,7 +69,8 @@ docker run --rm \
   ghcr.io/xraph/octopus:0.7.0
 ```
 
-Always name a release tag. There is no moving `latest` to follow. See [Image tags](#image-tags).
+Always name a release tag. `latest` moves to each new release, breaking changes included. See
+[Image tags](#image-tags).
 
 </Step>
 
@@ -91,18 +92,22 @@ curl -s   http://localhost:8080/metrics   # Prometheus text-format metrics
 
 ## Image tags
 
-Every release pushes three tags for the same multi-arch image. For release `0.7.0` that is:
+Every release pushes these tags for the same multi-arch image. For release `0.7.0` that is:
 
 | Tag | Example | Moves? |
 |-----|---------|--------|
 | `{{version}}` | `0.7.0` | No. Fixed to that release. |
 | `{{major}}.{{minor}}` | `0.7` | Yes. Follows the newest patch release of that minor line. |
 | `sha-<7 hex>` | `sha-1a2b3c4` | No. Fixed to that commit. |
+| `latest` | `latest` | Yes. Follows the highest stable version. |
 
-Octopus does not publish a `latest` tag. The `latest` tag you can still see on ghcr is left over
-from an older workflow. It is frozen at the 0.4.1 index
-(`sha256:84624c71f16423edea9753a24acd15cd3287adc5b39100c4fe416aeb7363458f`) and will not move
-again, so pulling the `latest` tag gives you 0.4.1 forever. Use a version tag.
+Pre-releases and patches to an older minor line do not move `latest`. Use it to try Octopus, and a
+version tag or a digest for anything you run: a minor release can contain breaking changes.
+
+From 0.5.0 until 0.7.0 was out, `latest` was frozen at 0.4.1. If you relied on that, name
+`ghcr.io/xraph/octopus:0.4.1` to stay on it, and read the
+[changelog](https://github.com/xraph/octopus/blob/main/CHANGELOG.md) before you upgrade: 0.7.0 fixes
+security problems that 0.4.1 has.
 
 ### Pin by digest
 

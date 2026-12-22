@@ -34,7 +34,7 @@ The image is published to `ghcr.io/xraph/octopus`, built for `linux/amd64` and `
 entrypoint is the `octopus` binary, and it expects a config file mounted at
 `/etc/octopus/config.yaml`.
 
-Pull the image. Name a release tag, as there is no `latest` (see [Image tags](/docs/deployment/docker#image-tags)):
+Pull the image. Name a release tag, as `latest` moves with each release (see [Image tags](/docs/deployment/docker#image-tags)):
 
 ```bash
 docker pull ghcr.io/xraph/octopus:0.7.0

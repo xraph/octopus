@@ -157,7 +157,7 @@ spec:
           # To pin by digest, read the per-arch digests from the release asset:
           #   gh release download v0.7.0 --repo xraph/octopus --pattern octopus-image-digests.json
           # and use ghcr.io/xraph/octopus@<index_digest> here.
-          # Bump this tag with each release (there is no moving `latest`).
+          # Bump this tag with each release (`latest` would move on its own).
           image: ghcr.io/xraph/octopus:0.7.0
           imagePullPolicy: IfNotPresent
           args: ["serve", "--config", "/etc/octopus/config.yaml"]
