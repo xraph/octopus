@@ -8,10 +8,11 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off, and the cache of sign-ins could take one caller for another.
 
-Three things to check first, each explained below:
+Four things to check first, each explained below:
 
 - Streaming routes that are meant to be public need `skip_auth: true` when `auth.global_enforce` is on.
 - Rhai authorization rules take effect for the first time. A `deny` rule copied from the example configs must be inverted.
+- OPA and AuthZEN policies now receive the claims of JWT and OIDC tokens, and can decide differently.
 - Custom middleware that reads request bodies, the default, now reads gRPC requests into memory.
 
 ### Security
@@ -33,6 +34,11 @@ Three things to check first, each explained below:
   - Naming an `auth_provider` on a route does not by itself require a token, as before. Use `global_enforce`, or a role, scope or rule.
   - If a proxy in front of Octopus sets these headers for your upstreams, use other names for one of the two.
   - A gateway with no `auth_providers` and without `global_enforce` runs no authentication layer. As before, it checks no route requirements and passes these headers on.
+- `principal.attributes` holds the claims of the token for callers of `jwt` and `oidc` providers. It was always empty for them; only `introspection` filled it. An OPA or AuthZEN policy meant to refuse callers by a claim, such as `suspended`, never saw it there and let them through. All claims of the verified token are there, with their JSON type, including `iss`, `aud` and `exp`. `forward_auth` and `mtls` callers still have no attributes.
+
+  What to check when upgrading:
+  - OPA receives every claim in `input.principal.attributes`, AuthZEN in `subject.properties` (where the gateway's own `name`, `roles` and `scopes` win over claims of the same name). A policy that reads those fields can decide differently. Both already received the token itself, in the request headers, so they can learn nothing new from this, but claims with personal data may now show up in their decision logs.
+  - Rhai rules can use the claims too, as in `principal.attributes.level >= 3`.
 - WebSocket upgrades, SSE requests and gRPC calls skipped authentication. The gateway sent them to the upstream before it looked up the route's auth settings and ran the middleware chain, so token checks, role, scope and policy rules, per-route rate limits, script plugins and the Host/SNI check never saw them. Adding `Accept: text/event-stream`, or `Upgrade: websocket`, or a `Content-Type` of `application/grpc` to a request was enough to reach a protected route with no token. All three now pass the same checks as any other request before the upstream is contacted, and still stream. Every earlier version that proxies these requests is affected; upstreams that check tokens themselves were still protected by that check.
 
   What to check when upgrading:
@@ -77,7 +83,7 @@ Three things to check first, each explained below:
   - `action` does not change the decision of an external engine. As before, when OPA or AuthZEN decides a global rule, a refusal is a refusal for both actions.
   - With `engine: opa` or `both` and an `opa` block, global rules without an `engine` of their own go to OPA, as before. Set `engine: rhai` on the ones meant for Rhai.
 - `principal.attributes` in Rhai rules keeps the JSON type of each claim, so `email_verified == true` and `level >= 3` work. Everything but strings was turned into text.
-- Rhai rules can build arrays and maps of at most 10,000 elements. Without a limit, a rule that doubles an array could use up the gateway's memory before it reached the limit on operations.
+- Rhai rules can build arrays and maps of at most 10,000 elements. Without a limit, a rule that doubles an array could use up the gateway's memory before it reached the limit on operations. The limit of 4096 bytes on strings does not count the text in `principal`, so long claims do not make a rule fail.
 - The JSON schema in `schema/` accepts `engine` on a global rule and gives the default of `action` as `allow`, which is what the gateway uses.
 - The Docker commands in the README and the docs named the image `ghcr.io/xraph/octopus:0.6.0`, which was never published, so pulling it failed. They name this release now.
 

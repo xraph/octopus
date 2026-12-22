@@ -34,6 +34,18 @@ pub struct Claims {
     pub name: Option<String>,
 }
 
+/// Verify `token` and read its claims: the ones a principal is built from, and
+/// all of them as they are in the token, for the principal's attributes.
+pub(crate) fn decode_claims(
+    token: &str,
+    key: &DecodingKey,
+    validation: &Validation,
+) -> jsonwebtoken::errors::Result<(Claims, HashMap<String, serde_json::Value>)> {
+    let all = decode::<serde_json::Map<String, serde_json::Value>>(token, key, validation)?.claims;
+    let claims = Claims::deserialize(&all)?;
+    Ok((claims, all.into_iter().collect()))
+}
+
 /// JWT auth provider
 pub struct JwtProvider {
     name: String,
@@ -130,9 +142,8 @@ impl AuthProviderInstance for JwtProvider {
             None => return Ok(AuthResult::Unauthenticated),
         };
 
-        match decode::<Claims>(token, &self.decoding_key, &self.validation) {
-            Ok(token_data) => {
-                let claims = token_data.claims;
+        match decode_claims(token, &self.decoding_key, &self.validation) {
+            Ok((claims, attributes)) => {
                 let scopes = claims
                     .scope
                     .map(|s| s.split_whitespace().map(String::from).collect())
@@ -144,7 +155,7 @@ impl AuthProviderInstance for JwtProvider {
                     roles: claims.roles,
                     scopes,
                     provider: self.name.clone(),
-                    attributes: HashMap::new(),
+                    attributes,
                 }))
             }
             Err(e) => Ok(AuthResult::Failed(format!("Invalid JWT: {e}"))),

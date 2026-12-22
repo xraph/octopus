@@ -146,8 +146,10 @@ auth:
     global_rules:
       - name: "block-suspended-users"
         description: "Deny access to suspended accounts"
-        # Attributes are what the identity provider said about the caller. Only
-        # `introspection` providers fill them in (`api_key` sets `rate_limit`).
+        # Attributes are what the identity provider said about the caller: the
+        # claims of the token with `jwt` and `oidc`, the fields of the response
+        # with `introspection`. `api_key` sets only `rate_limit`; `forward_auth`
+        # and `mtls` set none, so their callers pass.
         engine: rhai
         rule: 'principal.attributes.get("suspended") == true'
         action: deny

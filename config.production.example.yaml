@@ -96,8 +96,8 @@ auth:
     engine: rhai
     global_rules:
       - name: "block-suspended"
-        # Refuses the request when true. Attributes come from `introspection`
-        # providers; other callers have no "suspended" attribute and pass.
+        # Refuses the request when true. With `jwt`, attributes are the claims of
+        # the token; callers without a "suspended" claim pass.
         rule: 'principal.attributes.get("suspended") == true'
         action: deny
 
