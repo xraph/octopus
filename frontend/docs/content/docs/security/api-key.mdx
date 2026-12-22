@@ -60,10 +60,7 @@ Each item in `keys`:
 
 ## Caching note
 
-A successful API-key match is cached by the auth-gateway only when the request also carries an
-`Authorization` header (or a TLS client CN). Keys presented solely in a custom header such as
-`X-API-Key`, or in a query parameter, are **not** cached and are re-validated on each request — a
-cheap in-memory lookup. See [token caching](/docs/security/authentication#token-caching).
+API keys are not cached: each request is a cheap in-memory lookup. See [token caching](/docs/security/authentication#token-caching).
 
 ## Example
 

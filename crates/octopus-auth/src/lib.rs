@@ -77,7 +77,7 @@ pub use authz::{AuthzEvaluator, RouteAuthzContext};
 pub use authzen::{AuthZenClient, Authorizer};
 pub use opa::{AuthzContext, AuthzDecision, OpaClient};
 pub use registry::{
-    AuthProviderInstance, AuthProviderRegistry, AuthRequest, AuthResult, Principal,
+    AuthProviderInstance, AuthProviderRegistry, AuthRequest, AuthResult, CacheKey, Principal,
 };
 
 // Re-exports: legacy

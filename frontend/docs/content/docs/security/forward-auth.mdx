@@ -49,12 +49,13 @@ each request and maps its response to an authentication outcome.
 
 ## Caching note
 
-The forward-auth provider itself does not cache decisions; its `cache_ttl` field is not consumed.
-However, the auth-gateway's shared token cache still applies when the request carries an
-`Authorization` header (the cache key hashes the provider name plus that header), so repeated
-requests with the same bearer token can be served from cache for `auth.token_cache_ttl`. Requests
-authenticated by `Cookie` alone (no `Authorization` header and no TLS client CN) are not cached and
-hit the auth service every time. See [token caching](/docs/security/authentication#token-caching).
+The provider's `cache_ttl` field is not consumed. The gateway's shared token cache applies instead:
+when `Authorization` is one of the `forward_headers` and the request carries it, an accepted request
+is remembered for `auth.token_cache_ttl`, and the auth service is not asked again about a request
+with the same method, URL and forwarded headers. A request that differs in any of them is sent to the
+auth service, and so is every request without an `Authorization` header, such as one authenticated by
+`Cookie` alone. Set `auth.token_cache_ttl: 0s` if the service must see every request. See
+[token caching](/docs/security/authentication#token-caching).
 
 ## Example
 

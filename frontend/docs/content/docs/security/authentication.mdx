@@ -131,18 +131,21 @@ See [routes configuration](/docs/configuration/routes) for the full route schema
 ## Token caching
 
 The provider registry caches successful authentications to avoid re-validating the same credential
-on every request. The cache key is derived per provider:
+on every request. A cached result is reused only for a request that has the same value for everything
+the provider goes by:
 
-- For requests with an `Authorization` header, the key is a SHA-256 hash of the provider name plus
-  the header value — so JWT and OIDC bearer tokens are cached by their token value.
-- For mTLS, the key is `mtls:<provider>:<cn>`.
-- Requests with neither an `Authorization` header nor a client CN (for example an API key in a
-  custom header only) are **not** cached.
+| Provider | Cached by |
+|----------|-----------|
+| `jwt`, `oidc`, `introspection` | The token, read from the provider's `header_name`. |
+| convention | The request host and the token. |
+| `forward_auth` | The method, the URL and the forwarded headers. Cached only when `Authorization` is one of them and the request has it. |
+| `api_key`, `mtls` | Not cached. Both are checked in memory. |
 
-A cached entry is reused while its age is below `auth.token_cache_ttl` (default `60s`); on expiry it
-is evicted on next access. Only **Authenticated** results are cached — failures and unauthenticated
-results are never cached. Separately, a background task runs every 120 seconds and sweeps expired
-entries from the cache so memory does not grow unbounded.
+The key is a SHA-256 hash that includes the provider name, so the cache holds no credentials.
+
+A cached entry is reused while its age is below `auth.token_cache_ttl` (default `60s`; `0s` turns the
+cache off). Only **Authenticated** results are cached, so failures and unauthenticated results are
+checked again every time. The cache holds at most 100,000 entries.
 
 <Callout type="info">
   Because caching keys on the credential value (not the decoded claims), a token whose `exp` passes

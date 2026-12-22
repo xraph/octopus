@@ -6,7 +6,7 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [0.7.0] - 2026-12-22
 
-Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, and routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off.
+Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off, and the cache of sign-ins could take one caller for another.
 
 Three things to check first, each explained below:
 
@@ -16,6 +16,14 @@ Three things to check first, each explained below:
 
 ### Security
 
+- The cache of successful sign-ins (`auth.token_cache_ttl`, 60 seconds by default) could take one caller for another. It went by the `Authorization` header, or by the client certificate's name when there was none, whatever the provider had checked. Within that time after a valid request:
+  - With an `api_key` provider, or a `jwt`, `oidc` or `introspection` provider with a `header_name` of its own, a request with the same `Authorization` header (or the same certificate name and no `Authorization`) was accepted as the first caller with another key or token, a wrong one, or none.
+  - With an `mtls` provider, a request with the same `Authorization` header was accepted under the first caller's certificate name, without a certificate too.
+  - With a convention provider, a token that one tenant's identity service had accepted was accepted on the hosts of other tenants.
+  - With a `forward_auth` provider, the answer for one URL and method was reused for all others with the same `Authorization` header.
+  - A token for one provider could be passed to another whose name is the start of the first one's name.
+
+  Each provider now names everything its answer depends on, and a sign-in is reused only when all of it is equal. `api_key` and `mtls` sign-ins are no longer cached. There is nothing to configure; a `forward_auth` service gets more requests, since it is asked about each URL.
 - A route with `require_roles`, `require_scopes` or `authz_rule` now refuses a request without credentials (`401`) when `auth.global_enforce` is off. Until now the requirement was only checked for callers that sent a token: with `require_roles: [admin]`, a wrong token got `401`, a valid one without the role `403`, and no token at all reached the upstream. With `global_enforce: true` such requests were already refused.
 - The identity headers (`auth.principal_header`, `roles_header` and `scopes_header`; `X-Auth-Principal`, `X-Auth-Roles` and `X-Auth-Scopes` by default) are removed from every incoming request before authentication, on `OPTIONS`, `skip_paths` and `skip_auth` routes too. A client could send its own: they reached the upstream unchanged on requests without a principal, and a principal without roles or scopes kept whatever the client had put in those two. Spellings with `_` for `-` are removed as well, since CGI and WSGI upstreams read both as the same header.
 
@@ -41,6 +49,7 @@ Three things to check first, each explained below:
 
 ### Changed
 
+- Sign-ins from a custom `AuthProviderInstance` are no longer cached unless it implements the new `cache_key`.
 - A middleware whose `needs_request_body` returns `true` (the default for custom middleware) now sees SSE and gRPC request bodies. For gRPC this reads the whole request into memory, up to `max_body_size`, so bidirectional calls need every middleware in the chain to return `false`. All middleware that `octopus serve` enables does, apart from the GraphQL layer on its own endpoint.
 - `least_connections` now balances by the requests each instance is serving. An instance's connection count was kept on a copy that the balancer never saw, and only SSE streams and WebSockets raised it, so every instance always showed 0 and every request went to the first healthy one. HTTP and gRPC requests, SSE streams and WebSockets now all count, from the moment the instance is picked until the response body ends or is dropped, or the socket closes. A request the proxy retries counts once, and a response the gateway reads into memory stops counting when it has been read. Between instances with equal counts the first one still wins, so a gateway that serves one request at a time keeps using it.
 - `active_connections` on an upstream instance in the admin API now shows those requests, for the same reason. It was always 0.

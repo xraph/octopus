@@ -1,7 +1,7 @@
 //! OIDC authentication provider with auto-discovery and JWKS refresh
 
 use crate::jwt_provider::Claims;
-use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, Principal};
+use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, CacheKey, Principal};
 use async_trait::async_trait;
 use dashmap::DashMap;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
@@ -220,6 +220,11 @@ impl AuthProviderInstance for OidcProvider {
 
     fn provider_type(&self) -> &'static str {
         "oidc"
+    }
+
+    fn cache_key(&self, req: &AuthRequest<'_>) -> Option<CacheKey> {
+        self.extract_token(req)
+            .map(|token| CacheKey::new().part(token))
     }
 }
 

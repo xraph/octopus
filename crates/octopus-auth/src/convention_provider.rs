@@ -12,7 +12,7 @@
 //! pools (an evicted provider is simply rebuilt on the next request).
 
 use crate::introspection_provider::IntrospectionProvider;
-use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult};
+use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, CacheKey};
 use async_trait::async_trait;
 use octopus_config::types::IntrospectionProviderConfig;
 use octopus_router::Convention;
@@ -144,6 +144,12 @@ impl AuthProviderInstance for ConventionAuthProvider {
 
     fn provider_type(&self) -> &'static str {
         "convention"
+    }
+
+    /// The host says which tenant's identity service judges the token.
+    fn cache_key(&self, req: &AuthRequest<'_>) -> Option<CacheKey> {
+        let token = req.headers.get(self.base_config.header_name.as_str())?;
+        Some(CacheKey::new().part(request_host(req)?).part(token))
     }
 }
 

@@ -1,6 +1,6 @@
 //! JWT authentication provider
 
-use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, Principal};
+use crate::registry::{AuthProviderInstance, AuthRequest, AuthResult, CacheKey, Principal};
 use async_trait::async_trait;
 use jsonwebtoken::{decode, Algorithm, DecodingKey, Validation};
 use octopus_config::types::JwtProviderConfig;
@@ -157,6 +157,11 @@ impl AuthProviderInstance for JwtProvider {
 
     fn provider_type(&self) -> &'static str {
         "jwt"
+    }
+
+    fn cache_key(&self, req: &AuthRequest<'_>) -> Option<CacheKey> {
+        self.extract_token(req)
+            .map(|token| CacheKey::new().part(token))
     }
 }
 
