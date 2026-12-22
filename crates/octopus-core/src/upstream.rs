@@ -4,6 +4,7 @@ use crate::types::{CircuitBreakerConfig, HealthCheckConfig, LoadBalanceStrategy,
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
 
 /// Upstream service cluster
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -67,7 +68,11 @@ fn default_tls_verify() -> bool {
 }
 
 /// Upstream service instance
-#[derive(Debug, Serialize, Deserialize)]
+///
+/// Clones share one active connection count: the router hands out clones, and
+/// a connection opened through one has to show on the instance the load
+/// balancer looks at.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamInstance {
     /// Instance ID
     pub id: String,
@@ -100,27 +105,10 @@ pub struct UpstreamInstance {
     /// Number of active connections (for least-connections LB)
     #[serde(skip)]
     #[serde(default)]
-    active_connections: AtomicU32,
+    active_connections: Arc<AtomicU32>,
 
     /// Metadata
     pub metadata: std::collections::HashMap<String, String>,
-}
-
-impl Clone for UpstreamInstance {
-    fn clone(&self) -> Self {
-        Self {
-            id: self.id.clone(),
-            address: self.address.clone(),
-            port: self.port,
-            weight: self.weight,
-            tls: self.tls,
-            sni: self.sni.clone(),
-            tls_verify: self.tls_verify,
-            healthy: self.healthy,
-            active_connections: AtomicU32::new(self.active_connections.load(Ordering::Relaxed)),
-            metadata: self.metadata.clone(),
-        }
-    }
 }
 
 impl UpstreamInstance {
@@ -135,7 +123,7 @@ impl UpstreamInstance {
             sni: None,
             tls_verify: true,
             healthy: true,
-            active_connections: AtomicU32::new(0),
+            active_connections: Arc::default(),
             metadata: Default::default(),
         }
     }
@@ -228,6 +216,17 @@ mod tests {
 
         instance.decrement_connections();
         assert_eq!(instance.active_connections(), 1);
+    }
+
+    #[test]
+    fn clones_share_the_connection_count() {
+        let instance = UpstreamInstance::new("inst-1", "127.0.0.1", 8080);
+        let selected = instance.clone();
+        selected.increment_connections();
+        assert_eq!(instance.active_connections(), 1);
+        drop(selected);
+        instance.decrement_connections();
+        assert_eq!(instance.active_connections(), 0);
     }
 
     #[test]

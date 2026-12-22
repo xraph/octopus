@@ -23,6 +23,8 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 ### Changed
 
 - A middleware whose `needs_request_body` returns `true` (the default for custom middleware) now sees SSE and gRPC request bodies. For gRPC this reads the whole request into memory, up to `max_body_size`, so bidirectional calls need every middleware in the chain to return `false`. All middleware that `octopus serve` enables does, apart from the GraphQL layer on its own endpoint.
+- `least_connections` now takes open SSE streams and WebSockets into account. An instance's connection count was kept on a copy that the balancer never saw, so every instance always showed 0 and every request went to the first healthy one. Ordinary HTTP and gRPC requests are still not counted: they go to the instance with the fewest open streams, and to the first one when there are none.
+- `active_connections` on an upstream instance in the admin API now shows its open SSE streams and WebSockets, for the same reason. It was always 0.
 - The per-route and distributed rate limiters no longer ask for request and response bodies, which had turned body streaming off for every route once any route set a `rate_limit`.
 
 ### Removed
