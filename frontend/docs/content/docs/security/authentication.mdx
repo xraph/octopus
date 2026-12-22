@@ -23,6 +23,12 @@ enforcement, no auth middleware exists and every request passes through unauthen
 <Steps>
 
 <Step>
+**Remove client identity headers.** `X-Auth-Principal`, `X-Auth-Roles` and `X-Auth-Scopes` (or the
+names you configured) are removed from every incoming request, including those the next three steps
+let through, so an upstream only ever sees values the gateway set.
+</Step>
+
+<Step>
 **Skip OPTIONS.** `OPTIONS` preflight requests bypass authentication entirely for CORS
 compatibility.
 </Step>
@@ -39,9 +45,10 @@ Patterns are exact strings, or a trailing `*` wildcard that matches a path prefi
 
 <Step>
 **Select the provider.** The provider name is the route's `auth_provider` if set, otherwise the
-global `auth.default_provider`. If neither resolves to a name and `auth.global_enforce` is `true`,
-the request fails with `500 configuration_error`. If neither resolves and enforcement is off, the
-request passes through unauthenticated.
+global `auth.default_provider`. If neither resolves to a name and authentication is required
+(`auth.global_enforce` is `true`, or the route sets `require_roles`, `require_scopes` or
+`authz_rule`), the request fails with `500 configuration_error`. Otherwise it passes through
+unauthenticated.
 </Step>
 
 <Step>
@@ -72,14 +79,14 @@ downstream rate limiter.
 | Outcome | `global_enforce: false` | `global_enforce: true` |
 | --- | --- | --- |
 | **Authenticated** | Proceed to authorization | Proceed to authorization |
-| **Unauthenticated** (no credentials) | Pass through unauthenticated | `401 unauthorized`, `WWW-Authenticate` challenge |
+| **Unauthenticated** (no credentials) | Pass through unauthenticated, or `401 unauthorized` if the route sets `require_roles`, `require_scopes` or `authz_rule` | `401 unauthorized`, `WWW-Authenticate` challenge |
 | **Failed** (bad credentials) | `401 unauthorized` with the failure reason | `401 unauthorized` with the failure reason |
 | Provider not found / errored | `500 auth_error` | `500 auth_error` |
 
 <Callout type="warn">
   A **Failed** result (invalid credentials) always returns `401`, regardless of `global_enforce`.
-  Enforcement only changes what happens when **no** credentials are presented: enforced routes
-  reject with `401`, unenforced routes pass through.
+  Enforcement only changes what happens when **no** credentials are presented: enforced routes, and
+  routes with role, scope or rule requirements, reject with `401`; other routes pass through.
 </Callout>
 
 Error responses are JSON: `{ "error": ..., "message": ..., "provider": ... }`. For `401` responses a
@@ -105,6 +112,7 @@ flow above are summarized here; the full reference is in
 | `authz` | object | — | Authorization settings (see [Authorization](/docs/security/authorization)). |
 
 Roles and scopes headers are only injected when the principal actually has roles or scopes.
+Otherwise the upstream receives no such header, even if the client sent one.
 
 ## Per-route fields
 
@@ -114,9 +122,9 @@ Each route may carry these authentication-related fields:
 | --- | --- | --- | --- |
 | `auth_provider` | string | none | Provider name overriding `auth.default_provider` for this route. |
 | `skip_auth` | boolean | `false` | Skip authentication and authorization for this route. |
-| `require_roles` | list of strings | `[]` | Authorization: principal must have at least one. |
-| `require_scopes` | list of strings | `[]` | Authorization: principal must have all of them. |
-| `authz_rule` | string | none | Authorization: a Rhai expression evaluated for this route. |
+| `require_roles` | list of strings | `[]` | Authorization: principal must have at least one. Requires credentials. |
+| `require_scopes` | list of strings | `[]` | Authorization: principal must have all of them. Requires credentials. |
+| `authz_rule` | string | none | Authorization: a Rhai expression evaluated for this route. Requires credentials. |
 
 See [routes configuration](/docs/configuration/routes) for the full route schema.
 

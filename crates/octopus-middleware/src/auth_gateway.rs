@@ -1,17 +1,18 @@
 //! Auth gateway middleware - orchestrates authentication and authorization
 //!
 //! This middleware:
-//! 1. Skips OPTIONS preflight requests (CORS compatibility)
-//! 2. Checks global skip paths
-//! 3. Checks per-route skip_auth flag
-//! 4. Selects the appropriate auth provider (route-level or default)
-//! 5. Authenticates via the selected provider (with token caching)
-//! 6. Injects principal headers for upstream services
+//! 1. Removes the identity headers the client sent
+//! 2. Skips OPTIONS preflight requests (CORS compatibility)
+//! 3. Checks global skip paths
+//! 4. Checks per-route skip_auth flag
+//! 5. Selects the appropriate auth provider (route-level or default)
+//! 6. Authenticates via the selected provider (with token caching)
 //! 7. Runs authorization checks (roles, scopes, Rhai rules, OPA)
-//! 8. Returns structured JSON error responses on 401/403
+//! 8. Injects principal headers for upstream services
+//! 9. Returns structured JSON error responses on 401/403
 
 use bytes::Bytes;
-use http::{Method, Request, Response, StatusCode};
+use http::{HeaderMap, HeaderName, Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use octopus_auth::{
     AuthProviderRegistry, AuthRequest, AuthResult, AuthzDecision, AuthzEvaluator, RouteAuthzContext,
@@ -40,6 +41,16 @@ pub struct MatchedRouteAuth {
     pub upstream: String,
     /// Route metadata
     pub metadata: HashMap<String, String>,
+}
+
+impl MatchedRouteAuth {
+    /// Whether the route sets a role, scope or rule requirement, which only an
+    /// authenticated caller can meet.
+    fn has_requirements(&self) -> bool {
+        !self.require_roles.is_empty()
+            || !self.require_scopes.is_empty()
+            || self.authz_rule.is_some()
+    }
 }
 
 /// Rate limit key set by auth middleware for downstream rate limiter
@@ -113,6 +124,44 @@ impl AuthGatewayMiddleware {
             }
         }
         false
+    }
+
+    /// Remove the identity headers from an incoming request, so the only ones
+    /// an upstream receives are those this middleware sets.
+    fn strip_identity_headers(&self, headers: &mut HeaderMap) {
+        let from_client: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| self.is_identity_header(name))
+            .cloned()
+            .collect();
+        for name in from_client {
+            debug!(header = %name, "Removing identity header sent by the client");
+            headers.remove(name);
+        }
+    }
+
+    /// Whether `name` is one of the configured identity headers. `_` counts as
+    /// `-`: CGI and WSGI upstreams read both as the same header.
+    fn is_identity_header(&self, name: &HeaderName) -> bool {
+        let dashed = |b: u8| {
+            if b == b'_' {
+                b'-'
+            } else {
+                b.to_ascii_lowercase()
+            }
+        };
+        [
+            &self.config.principal_header,
+            &self.config.roles_header,
+            &self.config.scopes_header,
+        ]
+        .into_iter()
+        .any(|header| {
+            header
+                .bytes()
+                .map(dashed)
+                .eq(name.as_str().bytes().map(dashed))
+        })
     }
 
     /// Build a structured JSON error response
@@ -197,19 +246,22 @@ impl Middleware for AuthGatewayMiddleware {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
-        // 1. Skip OPTIONS preflight (CORS compatibility)
+        // 1. Remove identity headers sent by the client, before any way out
+        self.strip_identity_headers(req.headers_mut());
+
+        // 2. Skip OPTIONS preflight (CORS compatibility)
         if method == Method::OPTIONS {
             debug!(path = %path, "Skipping auth for OPTIONS preflight");
             return next.run(req).await;
         }
 
-        // 2. Check global skip paths
+        // 3. Check global skip paths
         if self.is_skip_path(&path) {
             debug!(path = %path, "Skipping auth for skip path");
             return next.run(req).await;
         }
 
-        // 3. Check per-route auth config
+        // 4. Check per-route auth config
         let route_auth = req.extensions().get::<MatchedRouteAuth>().cloned();
 
         if let Some(ref ra) = route_auth {
@@ -219,7 +271,14 @@ impl Middleware for AuthGatewayMiddleware {
             }
         }
 
-        // 4. Determine provider
+        // A role, scope or rule requirement cannot be met without a principal,
+        // so it demands one whether or not auth is enforced globally.
+        let auth_required = self.config.global_enforce
+            || route_auth
+                .as_ref()
+                .is_some_and(MatchedRouteAuth::has_requirements);
+
+        // 5. Determine provider
         let provider_name = route_auth
             .as_ref()
             .and_then(|ra| ra.auth_provider.as_deref())
@@ -228,8 +287,8 @@ impl Middleware for AuthGatewayMiddleware {
         let provider_name = match provider_name {
             Some(p) => p,
             None => {
-                if self.config.global_enforce {
-                    // No provider configured but enforcement is on
+                if auth_required {
+                    // No provider configured but authentication is required
                     return Ok(self.error_response(
                         StatusCode::INTERNAL_SERVER_ERROR,
                         "configuration_error",
@@ -238,12 +297,12 @@ impl Middleware for AuthGatewayMiddleware {
                         None,
                     ));
                 }
-                // No enforcement and no provider - pass through
+                // Not required and no provider - pass through
                 return next.run(req).await;
             }
         };
 
-        // 5. Authenticate
+        // 6. Authenticate
         let tls_cn = req
             .extensions()
             .get::<octopus_tls::TlsClientCn>()
@@ -281,7 +340,7 @@ impl Middleware for AuthGatewayMiddleware {
                     "Authentication successful"
                 );
 
-                // 6. Run authorization
+                // 7. Run authorization
                 let route_authz = route_auth.as_ref().map(|ra| RouteAuthzContext {
                     require_roles: ra.require_roles.clone(),
                     require_scopes: ra.require_scopes.clone(),
@@ -331,7 +390,7 @@ impl Middleware for AuthGatewayMiddleware {
                     }
                 }
 
-                // 7. Inject principal headers
+                // 8. Inject principal headers
                 let headers = req.headers_mut();
                 if let (Ok(name), Ok(val)) = (
                     http::header::HeaderName::from_bytes(self.config.principal_header.as_bytes()),
@@ -366,7 +425,7 @@ impl Middleware for AuthGatewayMiddleware {
                 next.run(req).await
             }
             AuthResult::Unauthenticated => {
-                if self.config.global_enforce {
+                if auth_required {
                     Ok(self.error_response(
                         StatusCode::UNAUTHORIZED,
                         "unauthorized",
@@ -375,7 +434,7 @@ impl Middleware for AuthGatewayMiddleware {
                         None,
                     ))
                 } else {
-                    // No credentials but not enforcing - pass through
+                    // No credentials and none required - pass through
                     next.run(req).await
                 }
             }

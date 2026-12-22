@@ -52,6 +52,8 @@ pub struct Upstream {
     pub last: Arc<Mutex<Option<(u64, u64)>>>,
     /// Trailers of the last request that sent any.
     pub last_trailers: Arc<Mutex<Option<http::HeaderMap>>>,
+    /// Headers of the last request, as the gateway sent them.
+    pub last_headers: Arc<Mutex<Option<http::HeaderMap>>>,
 }
 
 impl Upstream {
@@ -69,6 +71,9 @@ impl Upstream {
     }
     pub fn last_trailers(&self) -> Option<http::HeaderMap> {
         self.last_trailers.lock().unwrap().clone()
+    }
+    pub fn last_headers(&self) -> Option<http::HeaderMap> {
+        self.last_headers.lock().unwrap().clone()
     }
 }
 
@@ -113,6 +118,7 @@ async fn serve(
     req: http::Request<Incoming>,
 ) -> http::Response<BoxBody<Bytes, Infallible>> {
     state.hits.fetch_add(1, Ordering::SeqCst);
+    *state.last_headers.lock().unwrap() = Some(req.headers().clone());
     let header = |name: &str| {
         req.headers()
             .get(name)
