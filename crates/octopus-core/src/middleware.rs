@@ -11,6 +11,27 @@ use std::sync::Arc;
 /// Body type alias
 pub type Body = Full<Bytes>;
 
+/// Request extension the gateway sets on a request it will answer by opening a
+/// WebSocket to the upstream if the chain lets it through.
+///
+/// The gateway decides this, not the client's headers alone, so a middleware
+/// can rely on it: a request without the extension is proxied as plain HTTP.
+/// Such a request has no body, and the messages that follow the upgrade never
+/// pass through the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WebSocketRequest;
+
+/// Response extension the gateway sets when the upstream's body is an
+/// open-ended stream: Server-Sent Events, or a gRPC response.
+///
+/// Such a body is never read into memory, whatever
+/// [`Middleware::needs_response_body`] says, because it may not end. The
+/// response runs through the chain with an empty placeholder body, so a
+/// middleware that would compress, store or rewrite the body must return the
+/// response as it is when it finds this extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LiveBody;
+
 /// Middleware trait for request/response processing
 #[async_trait]
 pub trait Middleware: Send + Sync + fmt::Debug {
@@ -65,6 +86,8 @@ pub trait Middleware: Send + Sync + fmt::Debug {
     /// stream through it. The answer must agree with what `call` then does: a
     /// middleware that returns `false` and then compresses or caches the body
     /// would see the empty placeholder.
+    ///
+    /// Not asked about a response marked [`LiveBody`], which always streams.
     fn needs_response_body(
         &self,
         _req: &http::request::Parts,

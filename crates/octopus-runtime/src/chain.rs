@@ -12,10 +12,8 @@ use octopus_config::types::{
 };
 use octopus_core::middleware::Middleware;
 
-/// The CORS layer for the global `cors` policy. The chain runs it for ordinary
-/// responses; the handler applies the same layer to streamed responses (SSE,
-/// gRPC-web), which return before the chain.
-pub(crate) fn cors_layer(c: &CorsGlobalConfig) -> octopus_middleware::Cors {
+/// The CORS layer for the global `cors` policy.
+fn cors_layer(c: &CorsGlobalConfig) -> octopus_middleware::Cors {
     octopus_middleware::Cors::with_config(octopus_middleware::CorsConfig {
         allowed_origins: c.allowed_origins.clone(),
         allowed_methods: c

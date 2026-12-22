@@ -6,7 +6,7 @@ use bytes::Bytes;
 use http::{header, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use octopus_config::types::GraphQLConfig;
-use octopus_core::middleware::{Body, Middleware, Next};
+use octopus_core::middleware::{Body, Middleware, Next, WebSocketRequest};
 use octopus_core::{Error, Result};
 
 use crate::playground::graphiql_html;
@@ -113,6 +113,12 @@ impl Middleware for GraphQlMiddleware {
             return next.run(req).await;
         }
 
+        // A subscription socket carries its operations in messages, after the
+        // upgrade; there is no query here to validate.
+        if req.extensions().get::<WebSocketRequest>().is_some() {
+            return next.run(req).await;
+        }
+
         // Serve the IDE on a plain HTML GET.
         if self.playground && Self::is_playground_request(&req) {
             return Self::html_response(graphiql_html(&self.endpoint));
@@ -211,6 +217,28 @@ mod tests {
             .unwrap();
         let resp = mw.call(req, delegating_next()).await.unwrap();
         assert_eq!(resp.headers().get("x-delegated").unwrap(), "1");
+    }
+
+    /// A subscription socket opens on the endpoint without a query. Only the
+    /// gateway's own mark lets it through, not the client's headers.
+    #[tokio::test]
+    async fn websocket_upgrade_delegates_to_next() {
+        let mw = GraphQlMiddleware::from_config(&cfg());
+        let upgrade = || {
+            Request::builder()
+                .uri("/graphql")
+                .header(header::CONNECTION, "Upgrade")
+                .header(header::UPGRADE, "websocket")
+                .body(Full::new(Bytes::new()))
+                .unwrap()
+        };
+        let mut req = upgrade();
+        req.extensions_mut().insert(WebSocketRequest);
+        let resp = mw.call(req, delegating_next()).await.unwrap();
+        assert_eq!(resp.headers().get("x-delegated").unwrap(), "1");
+
+        let resp = mw.call(upgrade(), delegating_next()).await.unwrap();
+        assert!(resp.headers().get("x-delegated").is_none());
     }
 
     #[tokio::test]
