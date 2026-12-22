@@ -4,6 +4,10 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ## [Unreleased]
 
+### Fixed
+
+- The `octopus_active_connections` metric, also shown on the admin dashboard, crept up and never came back down. It was not lowered when a client disconnected before the upstream answered, or when a convention route could not work out an upstream from the request's host. As before, it counts ordinary HTTP requests until the upstream answers.
+
 ## [0.7.0] - 2026-12-22
 
 Upgrade if you use Octopus for authentication. WebSocket, SSE and gRPC requests skipped it in every earlier version, and routes that require a role, scope or rule let callers without a token through when `auth.global_enforce` was off.

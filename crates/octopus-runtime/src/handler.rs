@@ -159,6 +159,23 @@ impl Drop for InstanceConnection {
     }
 }
 
+/// One request in the active connections metric, for as long as this value
+/// lives.
+struct ActiveConnection(Arc<MetricsCollector>);
+
+impl ActiveConnection {
+    fn new(metrics: &Arc<MetricsCollector>) -> Self {
+        metrics.increment_active_connections();
+        Self(Arc::clone(metrics))
+    }
+}
+
+impl Drop for ActiveConnection {
+    fn drop(&mut self) {
+        self.0.decrement_active_connections();
+    }
+}
+
 /// Dispatch target for the QUIC listener.
 ///
 /// An HTTP/3 request body arrives as a stream read from QUIC (see
@@ -2289,8 +2306,9 @@ impl RequestHandler {
                 head
             });
 
-        // Track active connections
-        self.metrics_collector.increment_active_connections();
+        // In the metric until the upstream has answered. Any other way out of
+        // this function gives it up too, a client that leaves included.
+        let active = ActiveConnection::new(&self.metrics_collector);
 
         // Find matching route
         let route = match self.router.find_route(&host, &method, &path) {
@@ -2314,7 +2332,6 @@ impl RequestHandler {
                     latency,
                     "none".to_string(),
                 );
-                self.metrics_collector.decrement_active_connections();
 
                 return self.error_response_body(StatusCode::NOT_FOUND, "Route not found");
             }
@@ -2349,7 +2366,6 @@ impl RequestHandler {
                     latency,
                     route.upstream_name.clone(),
                 );
-                self.metrics_collector.decrement_active_connections();
 
                 return self.error_response_body(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -2426,8 +2442,7 @@ impl RequestHandler {
         };
         let latency = start_time.elapsed();
 
-        // Decrement active connections
-        self.metrics_collector.decrement_active_connections();
+        drop(active);
 
         match result {
             Ok(response) => {

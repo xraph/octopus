@@ -647,6 +647,58 @@ async fn an_instance_is_released_when_the_client_disconnects() {
     }
 }
 
+/// The `octopus_active_connections` metric goes back to zero after a request
+/// that is answered, that the client gives up on before the upstream answers,
+/// or whose upstream cannot be worked out from its host.
+#[tokio::test]
+async fn the_active_connections_metric_returns_to_zero() {
+    let (upstream, addr) = Upstream::spawn(false).await;
+    let gw = Gateway::start(vec![plain("u1", addr)], None).await;
+    gw.router
+        .add_route(
+            RouteBuilder::new()
+                .method(http::Method::GET)
+                .path("/by-host")
+                .upstream_name("unused")
+                .convention(Some(octopus_router::Convention {
+                    base_suffix: ".example.cloud".into(),
+                    roles: vec![octopus_router::LabelRole::Namespace],
+                    default_service: Some("api".into()),
+                    port: 80,
+                    script: None,
+                    backend: octopus_router::BackendStrategy::default(),
+                    route_rules: vec![],
+                }))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let metrics = gw.handler.metrics_collector();
+    let start = |path: &str| {
+        let handler = gw.handler.clone();
+        let req = Request::get(format!("http://gateway.test{path}"))
+            .body(Full::<Bytes>::default())
+            .unwrap();
+        tokio::spawn(async move { handler.handle(req).await })
+    };
+
+    assert!(within(start("/by-host")).await.unwrap().is_err());
+    assert_eq!(metrics.active_connections(), 0, "no upstream for the host");
+
+    let request = start("/slow");
+    eventually("waiting", 1, || metrics.active_connections()).await;
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert_eq!(metrics.active_connections(), 0, "the client left");
+
+    let request = start("/slow");
+    eventually("waiting again", 1, || metrics.active_connections()).await;
+    upstream.release.cancel();
+    let resp = within(request).await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(metrics.active_connections(), 0, "answered");
+}
+
 /// A middleware that answers itself, fails, or sends the request again leaves
 /// only what the client is still reading on the instance.
 #[tokio::test]
