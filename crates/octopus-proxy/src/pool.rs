@@ -75,6 +75,34 @@ async fn handshake_tls(
     spawn_http1_handshake(TokioIo::new(tls_stream)).await
 }
 
+/// Open an HTTP/1.1 connection to `instance`, over TLS if it is an https
+/// upstream. The connection belongs to no pool. `connect_timeout` bounds the
+/// TCP connect.
+pub(crate) async fn open_connection(
+    instance: &UpstreamInstance,
+    connect_timeout: Duration,
+) -> Result<http1::SendRequest<UpstreamBody>> {
+    let addr = format!("{}:{}", instance.address, instance.port);
+
+    debug!(upstream = %addr, "Creating new connection");
+
+    let stream = timeout(connect_timeout, TcpStream::connect(&addr))
+        .await
+        .map_err(|_| Error::UpstreamTimeout)?
+        .map_err(|e| Error::UpstreamConnection(format!("Failed to connect: {e}")))?;
+
+    if let Err(e) = stream.set_nodelay(true) {
+        warn!("Failed to set TCP_NODELAY: {}", e);
+    }
+
+    if instance.is_tls() {
+        let domain = instance.sni.as_deref().unwrap_or(&instance.address);
+        handshake_tls(stream, domain, instance.tls_verify).await
+    } else {
+        handshake_plain(stream).await
+    }
+}
+
 /// How often a request waiting for a connection slot looks again for a pooled
 /// connection that has finished its previous response body.
 const IDLE_RECHECK_INTERVAL: Duration = Duration::from_millis(25);
@@ -487,47 +515,18 @@ impl ConnectionPool {
         key: &UpstreamKey,
         pool: &UpstreamPool,
     ) -> Result<PooledConnection> {
-        let addr = format!("{}:{}", instance.address, instance.port);
-
-        debug!(upstream = %addr, "Creating new connection");
-
-        // Connect with timeout
-        let stream = timeout(self.config.connect_timeout, TcpStream::connect(&addr))
+        let sender = open_connection(instance, self.config.connect_timeout)
             .await
-            .map_err(|_| Error::UpstreamTimeout)?
-            .map_err(|e| {
-                pool.metrics.record_error();
-                Error::UpstreamConnection(format!("Failed to connect: {e}"))
-            })?;
-
-        // Configure TCP stream
-        if let Err(e) = stream.set_nodelay(true) {
-            warn!("Failed to set TCP_NODELAY: {}", e);
-        }
-
-        // Wrap in TLS for https upstreams; otherwise hand the raw stream to the
-        // HTTP/1.1 handshake exactly as before. Both helpers return the same
-        // `SendRequest` type so the rest of the path stays single-typed.
-        let sender = if instance.is_tls() {
-            let domain = instance
-                .sni
-                .clone()
-                .unwrap_or_else(|| instance.address.clone());
-            handshake_tls(stream, &domain, instance.tls_verify)
-                .await
-                .inspect_err(|_| {
+            .inspect_err(|e| {
+                if !matches!(e, Error::UpstreamTimeout) {
                     pool.metrics.record_error();
-                })?
-        } else {
-            handshake_plain(stream).await.inspect_err(|_| {
-                pool.metrics.record_error();
-            })?
-        };
+                }
+            })?;
 
         pool.metrics.record_created();
 
         info!(
-            upstream = %addr,
+            upstream = %format_args!("{}:{}", instance.address, instance.port),
             total_created = pool.metrics.connections_created.load(Ordering::Relaxed),
             "Created new connection"
         );
