@@ -220,12 +220,22 @@ impl Gateway {
     /// Start a gateway with `gateway_extra` appended to its `gateway:` block
     /// (indented two spaces) and `routes` as its routes, all to `upstream`.
     pub async fn start(upstream: SocketAddr, gateway_extra: &str, routes: &str) -> Self {
+        Self::start_draining(upstream, "1s", gateway_extra, routes).await
+    }
+
+    /// [`start`](Self::start) with a `shutdown_timeout` other than one second.
+    pub async fn start_draining(
+        upstream: SocketAddr,
+        shutdown_timeout: &str,
+        gateway_extra: &str,
+        routes: &str,
+    ) -> Self {
         let addr = free_port();
         let yaml = format!(
             r#"
 gateway:
   listen: "{addr}"
-  shutdown_timeout: 1s
+  shutdown_timeout: {shutdown_timeout}
   pre_stop_delay: 0s
 {gateway_extra}
 upstreams:
@@ -255,6 +265,25 @@ routes:
             shutdown,
             run,
         }
+    }
+
+    /// Tell the gateway to shut down, without waiting for it.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.trigger();
+    }
+
+    /// Whether the gateway has shut down.
+    pub fn is_stopped(&self) -> bool {
+        self.run.is_finished()
+    }
+
+    /// Wait up to `limit` for a gateway that was told to shut down.
+    pub async fn stopped(self, limit: Duration) {
+        tokio::time::timeout(limit, self.run)
+            .await
+            .unwrap_or_else(|_| panic!("the gateway was still running after {limit:?}"))
+            .unwrap()
+            .unwrap();
     }
 
     pub async fn stop(self) {

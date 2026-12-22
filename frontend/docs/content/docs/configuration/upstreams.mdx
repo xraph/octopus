@@ -53,7 +53,7 @@ upstreams:
 | Value | Strategy |
 | --- | --- |
 | `round_robin` | Round-robin (default). |
-| `least_connections` (alias `least_conn`) | Fewest in-flight connections. |
+| `least_connections` (alias `least_conn`) | Fewest requests in flight, open streams and WebSockets included. |
 | `weighted_round_robin` (alias `weighted`) | Round-robin weighted by instance `weight`. |
 | `random` | Random selection. |
 | `ip_hash` | Consistent hash on client IP. |

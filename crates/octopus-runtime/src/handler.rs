@@ -28,18 +28,40 @@ use std::task::{Context, Poll};
 use std::time::Instant;
 use tracing::{debug, error, info, warn};
 
-/// Body type — Left for buffered, Right for streaming (SSE / chunked)
+/// Body type. Left is a plain buffered body; Right streams from the upstream,
+/// or is counted until it has been sent, as every body that
+/// [`RequestHandler::handle`] returns for a counted request is.
 pub type Body = Either<Full<Bytes>, StreamedBody>;
 
-/// An upstream response body on its way to the client, frame by frame.
+/// A response body on its way to the client, frame by frame: an upstream's as
+/// it arrives, or one the gateway already holds.
 ///
-/// An SSE stream also carries its place in the connection counts, given up
-/// when the body ends or is dropped, whichever comes first. That covers a
-/// client that disconnects and a middleware that discards the response.
+/// It carries the request's place in the counts, given up when the body ends
+/// or is dropped, whichever comes first. That covers a client that disconnects
+/// and a middleware that discards the response.
 #[derive(Debug)]
 pub struct StreamedBody {
-    incoming: Incoming,
-    counted: Option<SseConnection>,
+    source: BodySource,
+    /// The request on its upstream instance.
+    connection: Option<InstanceConnection>,
+    /// The request in the gateway's in-flight count.
+    in_flight: Option<CountGuard>,
+}
+
+#[derive(Debug)]
+enum BodySource {
+    Upstream(Incoming),
+    Buffered(Full<Bytes>),
+}
+
+impl StreamedBody {
+    fn new(source: BodySource) -> Self {
+        Self {
+            source,
+            connection: None,
+            in_flight: None,
+        }
+    }
 }
 
 impl http_body::Body for StreamedBody {
@@ -50,45 +72,90 @@ impl http_body::Body for StreamedBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<http_body::Frame<Bytes>, hyper::Error>>> {
-        let frame = std::task::ready!(Pin::new(&mut self.incoming).poll_frame(cx));
+        let frame = std::task::ready!(match &mut self.source {
+            BodySource::Upstream(incoming) => Pin::new(incoming).poll_frame(cx),
+            BodySource::Buffered(full) => Pin::new(full)
+                .poll_frame(cx)
+                .map_err(|never| match never {}),
+        });
         if !matches!(frame, Some(Ok(_))) {
-            self.counted = None;
+            self.connection = None;
+            self.in_flight = None;
         }
         Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.incoming.is_end_stream()
+        match &self.source {
+            BodySource::Upstream(incoming) => incoming.is_end_stream(),
+            BodySource::Buffered(full) => full.is_end_stream(),
+        }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
-        self.incoming.size_hint()
-    }
-}
-
-/// One SSE request in the connection counts, the gateway's and its upstream
-/// instance's, for as long as this value lives.
-#[derive(Debug)]
-struct SseConnection {
-    instance: UpstreamInstance,
-    active: Arc<AtomicUsize>,
-}
-
-impl SseConnection {
-    fn open(instance: &UpstreamInstance, active: &Arc<AtomicUsize>) -> Self {
-        instance.increment_connections();
-        active.fetch_add(1, Ordering::Relaxed);
-        Self {
-            instance: instance.clone(),
-            active: Arc::clone(active),
+        match &self.source {
+            BodySource::Upstream(incoming) => incoming.size_hint(),
+            BodySource::Buffered(full) => full.size_hint(),
         }
     }
 }
 
-impl Drop for SseConnection {
+/// One more in a shared count, for as long as this value lives.
+#[derive(Debug)]
+struct CountGuard(Arc<AtomicUsize>);
+
+impl CountGuard {
+    fn new(count: &Arc<AtomicUsize>) -> Self {
+        count.fetch_add(1, Ordering::Relaxed);
+        Self(Arc::clone(count))
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// One request in the connection count of the upstream instance that serves
+/// it, for as long as this value lives. Opened as soon as the instance is
+/// selected, so the next selection sees it.
+#[derive(Debug)]
+struct InstanceConnection {
+    instance: UpstreamInstance,
+    /// An SSE stream or a WebSocket also has a count of its own.
+    stream: Option<CountGuard>,
+}
+
+impl InstanceConnection {
+    fn open(instance: &UpstreamInstance) -> Self {
+        instance.increment_connections();
+        Self {
+            instance: instance.clone(),
+            stream: None,
+        }
+    }
+
+    /// [`open`](Self::open), counted in `active` too.
+    fn open_stream(instance: &UpstreamInstance, active: &Arc<AtomicUsize>) -> Self {
+        let mut connection = Self::open(instance);
+        connection.stream = Some(CountGuard::new(active));
+        connection
+    }
+
+    /// Keep counting until the body of `response` ends or is dropped. A body
+    /// already read into memory is done with the upstream, so the count ends
+    /// here.
+    fn follow(self, response: &mut Response<Body>) {
+        if let Either::Right(streamed) = response.body_mut() {
+            streamed.connection = Some(self);
+        }
+    }
+}
+
+impl Drop for InstanceConnection {
     fn drop(&mut self) {
         self.instance.decrement_connections();
-        self.active.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -118,10 +185,7 @@ fn buffered(data: impl Into<Bytes>) -> Body {
 
 /// Create a streaming body from an Incoming response
 fn streaming(incoming: Incoming) -> Body {
-    Either::Right(StreamedBody {
-        incoming,
-        counted: None,
-    })
+    Either::Right(StreamedBody::new(BodySource::Upstream(incoming)))
 }
 
 /// Marks the placeholder response that stands in, while the middleware chain
@@ -329,14 +393,18 @@ const PRIVATE_NOT_FOUND_MESSAGE: &str =
 pub struct RequestHandler {
     router: Arc<Router>,
     proxy: Arc<HttpProxy>,
+    /// Requests handled since the start. Only ever goes up.
     request_count: Arc<AtomicUsize>,
+    /// Requests being handled now: until the response body has been sent, or
+    /// the WebSocket has closed. What a graceful shutdown waits for.
+    in_flight: Arc<AtomicUsize>,
     admin_handler: AdminHandler,
     middleware_chain: Arc<[Arc<dyn Middleware>]>,
     farp_handler: Option<Arc<FarpApiHandler>>,
     protocol_handlers: Arc<[Arc<dyn ProtocolHandler>]>,
     metrics_collector: Arc<MetricsCollector>,
     activity_log: Arc<ActivityLog>,
-    /// Active WebSocket connection count for graceful shutdown coordination
+    /// Active WebSocket connection count
     ws_active_count: Arc<AtomicUsize>,
     /// Active SSE connection count
     sse_active_count: Arc<AtomicUsize>,
@@ -407,6 +475,7 @@ impl std::fmt::Debug for RequestHandler {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RequestHandler")
             .field("request_count", &self.request_count)
+            .field("in_flight", &self.in_flight)
             .field("middleware_count", &self.middleware_chain.len())
             .field("protocol_handlers_count", &self.protocol_handlers.len())
             .finish()
@@ -443,6 +512,7 @@ impl RequestHandler {
             router,
             proxy,
             request_count,
+            in_flight: Arc::default(),
             admin_handler,
             middleware_chain: Arc::new([]), // Empty chain by default
             farp_handler: None,
@@ -501,6 +571,7 @@ impl RequestHandler {
             router,
             proxy,
             request_count,
+            in_flight: Arc::default(),
             admin_handler,
             middleware_chain,
             farp_handler,
@@ -563,6 +634,7 @@ impl RequestHandler {
             router,
             proxy,
             request_count,
+            in_flight: Arc::default(),
             admin_handler,
             middleware_chain,
             farp_handler,
@@ -604,6 +676,7 @@ impl RequestHandler {
             router,
             proxy,
             request_count,
+            in_flight: Arc::default(),
             admin_handler,
             middleware_chain,
             farp_handler: None,
@@ -667,6 +740,14 @@ impl RequestHandler {
     pub fn set_lifecycle(&mut self, lifecycle: LifecycleState, probe_routes: ProbeRoutes) {
         self.lifecycle = Some(lifecycle);
         self.probe_routes = probe_routes;
+    }
+
+    /// Get the number of requests in flight. A request is in flight until its
+    /// response body has been handed to the connection in full or dropped, so
+    /// open event streams, downloads and gRPC calls count, and a WebSocket
+    /// counts until it closes. Health probes and metrics scrapes never do.
+    pub fn in_flight_requests(&self) -> usize {
+        self.in_flight.load(Ordering::Relaxed)
     }
 
     /// Get the number of active WebSocket connections
@@ -1044,9 +1125,29 @@ impl RequestHandler {
             }
         }
 
-        // Increment request counter
         self.request_count.fetch_add(1, Ordering::Relaxed);
 
+        // In flight until the client has the whole response, so the body
+        // takes the count with it; an error gives it up here.
+        let in_flight = CountGuard::new(&self.in_flight);
+        let response = self.handle_counted(req).await?;
+        Ok(response.map(|body| {
+            let mut body = match body {
+                Either::Left(full) => StreamedBody::new(BodySource::Buffered(full)),
+                Either::Right(streamed) => streamed,
+            };
+            body.in_flight = Some(in_flight);
+            Either::Right(body)
+        }))
+    }
+
+    /// [`handle`](Self::handle) for a request that is in the request counts:
+    /// anything but a probe or a metrics scrape.
+    async fn handle_counted<B>(&self, req: Request<B>) -> Result<Response<Body>>
+    where
+        B: http_body::Body<Data = Bytes> + Send + 'static,
+        B::Error: std::fmt::Display,
+    {
         let method = req.method().clone();
         let path = req.uri().path().to_string();
 
@@ -1705,6 +1806,7 @@ impl RequestHandler {
             tracing::error!(upstream = %upstream_key, error = %e, "No upstream for WebSocket");
             Error::NoHealthyUpstream
         })?;
+        let connection = InstanceConnection::open_stream(&instance, &self.ws_active_count);
 
         // Build upstream WebSocket URL with path rewriting
         let upstream_base = instance.base_url();
@@ -1749,17 +1851,16 @@ impl RequestHandler {
                 Error::Internal("the client's connection was already upgraded".to_string())
             })?;
 
-        // Track connection
-        instance.increment_connections();
-        let instance_for_cleanup = instance.clone();
+        // The socket outlives this request, so it is in flight by itself.
+        let in_flight = CountGuard::new(&self.in_flight);
         let metrics = self.metrics_collector.clone();
         let route_key = format!("WS {path}");
-        let ws_count = self.ws_active_count.clone();
-        ws_count.fetch_add(1, Ordering::Relaxed);
 
         // 5. Spawn proxy task with already-connected upstream
         let ws_config = config.to_tungstenite_config();
         tokio::spawn(async move {
+            // Counted until this task ends, however it ends.
+            let _counted = (connection, in_flight);
             match on_upgrade.await {
                 Ok(upgraded) => {
                     tracing::debug!(upstream = %upstream_url, "WebSocket upgrade complete");
@@ -1809,9 +1910,6 @@ impl RequestHandler {
                     tracing::error!(error = %e, "WebSocket upgrade failed");
                 }
             }
-            // Cleanup
-            instance_for_cleanup.decrement_connections();
-            ws_count.fetch_sub(1, Ordering::Relaxed);
         });
 
         // 6. Return 101 Switching Protocols
@@ -1834,7 +1932,7 @@ impl RequestHandler {
     ///   Content-Length, X-Forwarded-For/Proto/Host, X-Real-IP, Host
     /// - Forwards Retry header from upstream response
     /// - Counted in `sse_active_count` and on the upstream instance until the
-    ///   response body ends or is dropped ([`SseConnection`])
+    ///   response body ends or is dropped ([`InstanceConnection`])
     /// - A connection of its own to the upstream, over TLS for an https one
     /// - Upstream connect timeout (10s)
     async fn handle_sse_proxy(&self, req: Request<Full<Bytes>>) -> Result<Response<Body>> {
@@ -1862,7 +1960,7 @@ impl RequestHandler {
 
         // Counted from here: any way out of this function that does not hand
         // the count to the response body gives it up.
-        let connection = SseConnection::open(&instance, &self.sse_active_count);
+        let connection = InstanceConnection::open_stream(&instance, &self.sse_active_count);
 
         // Build upstream URL with path rewriting + query string
         let upstream_path = Self::compute_upstream_path(&route, &path, &conv_rewrite);
@@ -1942,10 +2040,7 @@ impl RequestHandler {
             self.stream_or_collect(Some(&parts), upstream_resp).await?
         };
 
-        // The count goes with a streamed body; a buffered one is already read.
-        if let Either::Right(streamed) = response.body_mut() {
-            streamed.counted = Some(connection);
-        }
+        connection.follow(&mut response);
 
         // Ensure SSE headers are set even if upstream didn't set them
         let headers = response.headers_mut();
@@ -2030,6 +2125,7 @@ impl RequestHandler {
             error!(upstream = %upstream_key, error = %e, "No upstream for gRPC");
             Error::NoHealthyUpstream
         })?;
+        let connection = InstanceConnection::open(&instance);
 
         // Build upstream URL
         let upstream_base = instance.base_url();
@@ -2111,6 +2207,7 @@ impl RequestHandler {
                 } else {
                     self.stream_or_collect(Some(&parts), resp).await?
                 };
+                connection.follow(&mut response);
 
                 // Rewrite redirect headers for proxy-mode routes.
                 Self::apply_redirect_rewrite(
@@ -2268,6 +2365,10 @@ impl RequestHandler {
             "Upstream instance selected"
         );
 
+        // Counted from here, once however often the proxy retries (it stays
+        // on this instance). An error or a client that leaves gives it up.
+        let connection = InstanceConnection::open(&instance);
+
         // Apply path rewriting (strip_prefix / add_prefix) before proxying
         let upstream_path = Self::compute_upstream_path(&route, &path, &conv_rewrite);
         if upstream_path != path {
@@ -2358,6 +2459,7 @@ impl RequestHandler {
 
                 // Rewrite redirect headers for proxy-mode routes before returning.
                 let mut response = response;
+                connection.follow(&mut response);
                 Self::apply_redirect_rewrite(
                     &route,
                     &host,
@@ -4440,9 +4542,16 @@ mod tests {
             .unwrap()
     }
 
-    /// Whether the response body is streamed, and its bytes.
+    /// Whether the response body comes straight from the upstream, and its
+    /// bytes.
     async fn read_response(resp: Response<Body>) -> (bool, Bytes) {
-        let streamed = matches!(resp.body(), Either::Right(_));
+        let streamed = matches!(
+            resp.body(),
+            Either::Right(StreamedBody {
+                source: BodySource::Upstream(_),
+                ..
+            })
+        );
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         (streamed, bytes)
     }

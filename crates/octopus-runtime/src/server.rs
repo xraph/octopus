@@ -32,6 +32,22 @@ enum TlsMode {
 /// say otherwise.
 const DEFAULT_CONFIG_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 
+/// How long a shutdown waits, once no request is in flight, for connections to
+/// write out what is left of their responses and close. An idle connection
+/// closes at once; this bounds the wait for a client that stopped reading or
+/// is gone without having said so. Never extends `shutdown_timeout`.
+const CONNECTION_CLOSE_GRACE: Duration = Duration::from_secs(5);
+
+/// The same for QUIC. An open HTTP/3 connection cannot be told apart from one
+/// that still has packets to send, so this only leaves time for the last ones.
+const HTTP3_CLOSE_GRACE: Duration = Duration::from_secs(1);
+
+/// Tells the connections of a server to finish up: each closes as soon as it
+/// has no response left to send, and takes no further request. Sent `true`
+/// once, when the server stops accepting; a connection subscribes for as long
+/// as it is open, so `closed()` waits for all of them.
+type Closing = Arc<tokio::sync::watch::Sender<bool>>;
+
 /// Swap a reloaded config's routes and upstreams into `router`.
 ///
 /// Only what the config owns changes: routes of origin `config` are replaced,
@@ -85,13 +101,15 @@ fn apply_config_reload(
 }
 
 /// Serve a single connection (HTTP/1.1 or HTTP/2 auto-detected), injecting the
-/// optional client-certificate CN (mTLS) into request extensions.
+/// optional client-certificate CN (mTLS) into request extensions. Once
+/// `closing` says so, the connection ends after the response in progress.
 async fn serve_io<IO>(
     io: IO,
     handler: crate::RequestHandler,
     client_cn: Option<String>,
     sni: Option<String>,
     peer_addr: SocketAddr,
+    closing: Closing,
 ) where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -122,11 +140,28 @@ async fn serve_io<IO>(
             }
         });
     let io = hyper_util::rt::TokioIo::new(io);
-    if let Err(e) =
-        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection_with_upgrades(io, service)
-            .await
-    {
+    let builder =
+        hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
+    let mut connection = std::pin::pin!(builder.serve_connection_with_upgrades(io, service));
+    let mut closing = closing.subscribe();
+    let told_to_close = async move {
+        // An error means the server is gone, which is the same news.
+        let _ = closing.wait_for(|closing| *closing).await;
+        closing
+    };
+    let result = tokio::select! {
+        result = connection.as_mut() => result,
+        // Kept until the connection ends, so the server can wait for it.
+        _subscribed = told_to_close => {
+            connection.as_mut().graceful_shutdown();
+            // Closing one that has not sent a request yet reports an error.
+            if let Err(e) = connection.await {
+                tracing::debug!("Connection ended during shutdown: {}", e);
+            }
+            return;
+        }
+    };
+    if let Err(e) = result {
         tracing::error!("Connection error: {}", e);
     }
 }
@@ -135,10 +170,11 @@ async fn serve_io<IO>(
 ///
 /// Returns the stop sender and the task: sending `true` (or dropping the
 /// sender) makes the loop stop accepting and drop the socket. Connections
-/// already accepted finish on their own tasks.
+/// already accepted finish on their own tasks, when `closing` tells them to.
 fn spawn_admin_listener(
     listener: tokio::net::TcpListener,
     handler: crate::RequestHandler,
+    closing: Closing,
 ) -> (
     tokio::sync::watch::Sender<bool>,
     tokio::task::JoinHandle<()>,
@@ -157,7 +193,8 @@ fn spawn_admin_listener(
                     Ok((stream, addr)) => {
                         tracing::trace!("Accepted admin connection from {}", addr);
                         let handler = handler.clone();
-                        tokio::spawn(serve_io(stream, handler, None, None, addr));
+                        let closing = Arc::clone(&closing);
+                        tokio::spawn(serve_io(stream, handler, None, None, addr, closing));
                     }
                     Err(e) => tracing::error!("Failed to accept admin connection: {}", e),
                 },
@@ -321,10 +358,14 @@ impl Server {
 
     /// Bind the QUIC socket and spawn the HTTP/3 accept loop.
     ///
-    /// Returns the bound UDP address. HTTP/3 needs its own rustls config —
-    /// TLS 1.3 with `h3` ALPN — so the certificate is loaded again here rather
-    /// than reusing the TCP acceptor's config, which offers `h2`/`http/1.1`.
-    fn spawn_http3_listener(&self, handler: crate::RequestHandler) -> Result<std::net::SocketAddr> {
+    /// Returns the bound UDP address and the listener's connections. HTTP/3
+    /// needs its own rustls config (TLS 1.3 with `h3` ALPN), so the certificate
+    /// is loaded again here rather than reusing the TCP acceptor's config,
+    /// which offers `h2`/`http/1.1`.
+    fn spawn_http3_listener(
+        &self,
+        handler: crate::RequestHandler,
+    ) -> Result<(std::net::SocketAddr, octopus_http3::Http3Connections)> {
         let tls_config = self.config.gateway.tls.as_ref().ok_or_else(|| {
             Error::Config("HTTP/3 requires gateway.tls to be configured".to_string())
         })?;
@@ -350,10 +391,11 @@ impl Server {
 
         let listener = octopus_http3::Http3Listener::bind(udp_addr, quic_tls, http3)?;
         let bound = listener.local_addr()?;
+        let connections = listener.connections();
 
         tokio::spawn(listener.serve(Arc::new(handler)));
 
-        Ok(bound)
+        Ok((bound, connections))
     }
 
     /// Run the server
@@ -758,6 +800,8 @@ impl Server {
             }
         }
 
+        let closing: Closing = Arc::new(tokio::sync::watch::channel(false).0);
+
         // With a private admin listener the gateway port (TCP and QUIC) only
         // proxies, and the admin listener gets a clone made after every setter
         // above, so admin auth, the IP allowlist and probes apply unchanged.
@@ -765,14 +809,18 @@ impl Server {
             let mut private = handler.clone();
             private.set_listener_role(crate::handler::ListenerRole::Private);
             handler.set_listener_role(crate::handler::ListenerRole::Public);
-            spawn_admin_listener(listener, private)
+            spawn_admin_listener(listener, private, Arc::clone(&closing))
         });
 
         // Start the HTTP/3 listener on UDP, alongside the TCP listener above.
         // Config validation has already rejected http3.enabled without TLS.
+        let mut http3_connections = None;
         if self.config.gateway.http3.enabled {
             match self.spawn_http3_listener(handler.clone()) {
-                Ok(addr) => tracing::info!(%addr, "HTTP/3 (QUIC) listener started"),
+                Ok((addr, connections)) => {
+                    http3_connections = Some(connections);
+                    tracing::info!(%addr, "HTTP/3 (QUIC) listener started");
+                }
                 Err(e) => {
                     // A failed UDP bind must not take the TCP listener down:
                     // HTTP/3 is an optimisation, and every client can still
@@ -827,16 +875,17 @@ impl Server {
 
                             let handler = handler.clone();
                             let tls_mode = tls_mode.clone();
+                            let closing = Arc::clone(&closing);
 
                             // Spawn a task to handle this connection
                             tokio::spawn(async move {
                                 match tls_mode {
-                                    TlsMode::Plain => serve_io(stream, handler, None, None, addr).await,
+                                    TlsMode::Plain => serve_io(stream, handler, None, None, addr, closing).await,
                                     TlsMode::Static(acceptor) => match acceptor.accept(stream).await {
                                         Ok(tls_stream) => {
                                             let cn = octopus_tls::extract_client_cn(&tls_stream);
                                             let sni = octopus_tls::extract_server_name(&tls_stream);
-                                            serve_io(tls_stream, handler, cn, sni, addr).await;
+                                            serve_io(tls_stream, handler, cn, sni, addr, closing).await;
                                         }
                                         Err(e) => tracing::error!("TLS handshake failed: {}", e),
                                     },
@@ -844,7 +893,7 @@ impl Server {
                                         Ok(tls_stream) => {
                                             let cn = octopus_tls::extract_client_cn(&tls_stream);
                                             let sni = octopus_tls::extract_server_name(&tls_stream);
-                                            serve_io(tls_stream, handler, cn, sni, addr).await;
+                                            serve_io(tls_stream, handler, cn, sni, addr, closing).await;
                                         }
                                         Err(e) => tracing::error!("TLS handshake failed: {}", e),
                                     },
@@ -902,6 +951,11 @@ impl Server {
             }
         }
 
+        // Open connections take no more requests and close when they have sent
+        // what they are sending. A WebSocket is no longer hyper's by then and
+        // goes on until one side closes it.
+        closing.send_replace(true);
+
         // The admin listener stops accepting with the gateway.
         if let Some((stop, task)) = admin_stop {
             let _ = stop.send(true);
@@ -921,23 +975,25 @@ impl Server {
             "Waiting for in-flight requests to complete"
         );
 
-        // Poll active connections count until zero or timeout
-        loop {
-            let active = self
-                .request_count
-                .load(std::sync::atomic::Ordering::Relaxed);
+        // Everything a client is still being served counts, open-ended streams
+        // included: SSE, gRPC and WebSockets get the same window to finish as a
+        // slow request, and only the timeout cuts them off.
+        let drained = loop {
+            let active = handler.in_flight_requests();
 
             if active == 0 {
                 tracing::info!("All requests completed, shutting down cleanly");
-                break;
+                break true;
             }
 
             if start.elapsed() >= shutdown_timeout {
                 tracing::warn!(
                     active_requests = active,
+                    event_streams = handler.active_sse_connections(),
+                    websockets = handler.active_ws_connections(),
                     "Shutdown timeout reached, forcing shutdown"
                 );
-                break;
+                break false;
             }
 
             tracing::debug!(
@@ -948,6 +1004,26 @@ impl Server {
 
             // Sleep briefly before checking again
             tokio::time::sleep(Duration::from_millis(100)).await;
+        };
+
+        // A finished response may still be on its way out through its
+        // connection, and what is not written when the process exits is lost.
+        if drained {
+            let left = shutdown_timeout.saturating_sub(start.elapsed());
+            let closed =
+                tokio::time::timeout(left.min(CONNECTION_CLOSE_GRACE), closing.closed()).await;
+            if closed.is_err() {
+                tracing::warn!(
+                    connections = closing.receiver_count(),
+                    "Some connections did not close in time, dropping them"
+                );
+            }
+            if let Some(http3) = http3_connections {
+                let until = start.elapsed() + HTTP3_CLOSE_GRACE;
+                while http3.open() > 0 && start.elapsed() < until.min(shutdown_timeout) {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
         }
 
         // Set state to stopped

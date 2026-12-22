@@ -54,7 +54,15 @@ below).
 
 The gateway stops accepting new connections and waits for in-flight requests to finish, up to
 `gateway.shutdown_timeout` (**default `30s`**). Requests still running when the timeout elapses
-are cut off and the process exits.
+are cut off and the process exits. With nothing in flight, it exits right away.
+
+A request is in flight until its response has been sent in full. That includes streams: an open
+download, SSE stream or gRPC call counts until it ends, and a WebSocket until it closes. Octopus
+does not tell those clients to leave, so a gateway with long-lived streams usually takes the whole
+`shutdown_timeout`. Health probes and metrics scrapes never count.
+
+Open HTTP/1.1 and HTTP/2 connections take no new requests during the drain, and close after the
+response in progress.
 
 </Step>
 

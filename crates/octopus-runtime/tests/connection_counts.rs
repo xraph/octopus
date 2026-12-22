@@ -1,5 +1,6 @@
-//! The gateway counts an SSE stream, on itself and on the upstream instance
-//! that serves it, for as long as the stream is open and no longer.
+//! The gateway counts a request on the upstream instance that serves it from
+//! the moment the instance is picked until the response body ends or is
+//! dropped, and an SSE stream on itself for as long as the stream is open.
 //!
 //! Each test serves a real `RequestHandler` over TCP, so a client that
 //! goes away is noticed the way it is in production, and reads the counts from
@@ -24,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
 
 const TEST_CERT: &str = "-----BEGIN CERTIFICATE-----
 MIIBqTCCAVCgAwIBAgIUdXZJNtio8+gPkOsw2TsTczF8LiAwCgYIKoZIzj0EAwIw
@@ -46,14 +47,18 @@ MZJwLhzCrGHJXk0exP7K73agVp3RiDz7w/rmMBCmhSCppD+vpl7vMnZ9
 -----END PRIVATE KEY-----
 ";
 
-/// An SSE upstream. A stream sends one event and then stays open and silent
-/// until the test releases it.
+/// The upstream. By path:
+/// - `/json` answers at once, `/unavailable` with a `503`
+/// - `/slow` answers once the test releases it
+/// - `/download` and a gRPC `/pkg.Echo/Chat` send one frame, then stay open and
+///   silent until the test releases them; anything else does so as SSE
+/// - a WebSocket upgrade is accepted and stays open until the client closes it
 #[derive(Clone, Default)]
 struct Upstream {
     hits: Arc<AtomicUsize>,
     /// Streams the gateway has not finished with.
     open: Arc<AtomicUsize>,
-    release: Arc<Notify>,
+    release: CancellationToken,
 }
 
 /// Lowers `open` when the upstream's response body is dropped.
@@ -104,38 +109,59 @@ impl Upstream {
     {
         let service = hyper::service::service_fn(move |req| {
             let state = self.clone();
-            async move { Ok::<_, Infallible>(state.serve(&req)) }
+            async move { Ok::<_, Infallible>(state.serve(req).await) }
         });
-        let _ = hyper::server::conn::http1::Builder::new()
-            .serve_connection(TokioIo::new(io), service)
+        let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+            .serve_connection_with_upgrades(TokioIo::new(io), service)
             .await;
     }
 
-    fn serve(&self, req: &Request<Incoming>) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
+    async fn serve(
+        &self,
+        mut req: Request<Incoming>,
+    ) -> Response<UnsyncBoxBody<Bytes, Infallible>> {
         self.hits.fetch_add(1, Ordering::SeqCst);
-        if req.uri().path() == "/json" {
-            return Response::builder()
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Full::new(Bytes::from_static(b"{}")).boxed_unsync())
-                .unwrap();
+        if octopus_protocols::is_websocket_upgrade(&req) {
+            let resp = octopus_protocols::build_upgrade_response(&req).unwrap();
+            let on_upgrade = hyper::upgrade::on(&mut req);
+            tokio::spawn(async move {
+                let mut io = TokioIo::new(on_upgrade.await.unwrap());
+                let _ = tokio::io::copy(&mut io, &mut tokio::io::sink()).await;
+            });
+            return resp.map(BodyExt::boxed_unsync);
         }
+        let content_type = match req.uri().path() {
+            path @ ("/json" | "/slow" | "/unavailable") => {
+                if path == "/slow" {
+                    self.release.cancelled().await;
+                }
+                return Response::builder()
+                    .status(if path == "/unavailable" { 503 } else { 200 })
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(b"{}")).boxed_unsync())
+                    .unwrap();
+            }
+            "/download" => "application/octet-stream",
+            "/pkg.Echo/Chat" => "application/grpc",
+            _ => "text/event-stream",
+        };
         self.open.fetch_add(1, Ordering::SeqCst);
         let open = Open(Arc::clone(&self.open));
-        let release = Arc::clone(&self.release);
+        let release = self.release.clone();
         let events = futures::stream::unfold((true, open), move |(first, open)| {
-            let release = Arc::clone(&release);
+            let release = release.clone();
             async move {
                 if first {
                     let event = Bytes::from_static(b"data: one\n\n");
                     return Some((Ok(Frame::data(event)), (false, open)));
                 }
-                release.notified().await;
+                release.cancelled().await;
                 None
             }
         });
         let host = req.headers().get(header::HOST).cloned();
         let mut resp = Response::builder()
-            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CONTENT_TYPE, content_type)
             .header("x-seen-uri", req.uri().to_string())
             .body(StreamBody::new(events).boxed_unsync())
             .unwrap();
@@ -177,17 +203,38 @@ impl Middleware for Chain {
             Self::Retry => next.run(again).await,
         }
     }
+
+    fn needs_response_body(
+        &self,
+        _req: &http::request::Parts,
+        _resp: &http::response::Parts,
+    ) -> bool {
+        false
+    }
 }
 
-/// A gateway serving `GET /events` and `GET /json` from `instances`.
+/// Every path that streams its response, with the kind of request it takes.
+const STREAMS: [&str; 3] = ["/events", "/download", "/pkg.Echo/Chat"];
+
+/// A gateway in front of `instances`, balanced by `least_connections`.
 struct Gateway {
     addr: SocketAddr,
     handler: RequestHandler,
     router: Arc<Router>,
+    /// The total the admin API reports.
+    requests: Arc<AtomicUsize>,
 }
 
 impl Gateway {
     async fn start(instances: Vec<UpstreamInstance>, chain: Option<Chain>) -> Self {
+        Self::start_with(instances, chain, |_| {}).await
+    }
+
+    async fn start_with(
+        instances: Vec<UpstreamInstance>,
+        chain: Option<Chain>,
+        configure: impl FnOnce(&mut RequestHandler),
+    ) -> Self {
         let router = Arc::new(Router::new());
         let mut cluster = UpstreamCluster::new("up");
         cluster.strategy = LoadBalanceStrategy::LeastConnections;
@@ -195,7 +242,14 @@ impl Gateway {
             cluster.add_instance(instance);
         }
         router.register_upstream(cluster);
-        for path in ["/events", "/json"] {
+        for path in [
+            "/events",
+            "/json",
+            "/unavailable",
+            "/slow",
+            "/download",
+            "/ws",
+        ] {
             router
                 .add_route(
                     RouteBuilder::new()
@@ -207,19 +261,31 @@ impl Gateway {
                 )
                 .unwrap();
         }
+        router
+            .add_route(
+                RouteBuilder::new()
+                    .method(http::Method::POST)
+                    .path("/pkg.Echo/Chat")
+                    .upstream_name("up")
+                    .build()
+                    .unwrap(),
+            )
+            .unwrap();
         let client = HttpClient::with_timeout(Duration::from_secs(5));
         let chain: Vec<Arc<dyn Middleware>> = chain
             .into_iter()
             .map(|c| Arc::new(c) as Arc<dyn Middleware>)
             .collect();
-        let handler = RequestHandler::with_features(
+        let requests: Arc<AtomicUsize> = Arc::default();
+        let mut handler = RequestHandler::with_features(
             Arc::clone(&router),
             Arc::new(HttpProxy::new(client, ProxyConfig::default())),
-            Arc::default(),
+            Arc::clone(&requests),
             chain.into(),
             None,
             Arc::new([]),
         );
+        configure(&mut handler);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -242,6 +308,7 @@ impl Gateway {
             addr,
             handler,
             router,
+            requests,
         }
     }
 
@@ -259,19 +326,46 @@ impl Gateway {
         )
     }
 
-    fn get(&self, path: &str) -> Request<Full<Bytes>> {
-        Request::get(format!("http://{}{path}", self.addr))
-            .header(header::ACCEPT, "text/event-stream")
-            .body(Full::default())
-            .unwrap()
+    /// Each instance's connection count.
+    fn instances(&self) -> Vec<u32> {
+        self.counts().1
     }
 
-    /// Open a stream and read its first event.
-    async fn open(&self, http2: bool) -> Response<Incoming> {
+    /// The request `path` takes: a gRPC call, or a `GET` that accepts SSE
+    /// except where the test is about ordinary requests.
+    fn get(&self, path: &str) -> Request<Full<Bytes>> {
+        let uri = format!("http://{}{path}", self.addr);
+        match path {
+            "/pkg.Echo/Chat" => Request::post(uri)
+                .header(header::CONTENT_TYPE, "application/grpc")
+                .body(Full::new(Bytes::from_static(b"\0\0\0\0\0")))
+                .unwrap(),
+            "/download" | "/slow" | "/unavailable" => {
+                Request::get(uri).body(Full::default()).unwrap()
+            }
+            _ => Request::get(uri)
+                .header(header::ACCEPT, "text/event-stream")
+                .body(Full::default())
+                .unwrap(),
+        }
+    }
+
+    /// Send the request `path` takes; return the response head.
+    async fn send(&self, path: &str, http2: bool) -> Response<Incoming> {
         let client = Client::builder(TokioExecutor::new())
             .http2_only(http2)
             .build_http();
-        let mut resp = within(client.request(self.get("/events"))).await.unwrap();
+        within(client.request(self.get(path))).await.unwrap()
+    }
+
+    /// Open an SSE stream and read its first event.
+    async fn open(&self, http2: bool) -> Response<Incoming> {
+        self.open_path("/events", http2).await
+    }
+
+    /// Open a stream and read its first frame.
+    async fn open_path(&self, path: &str, http2: bool) -> Response<Incoming> {
+        let mut resp = self.send(path, http2).await;
         assert_eq!(resp.status(), StatusCode::OK);
         let frame = within(resp.body_mut().frame()).await.unwrap().unwrap();
         assert_eq!(frame.into_data().unwrap(), "data: one\n\n");
@@ -310,7 +404,7 @@ async fn counts_return_to_zero_when_the_stream_ends() {
         let first = gw.open(false).await;
         let second = gw.open(true).await;
         assert_eq!(gw.counts(), (2, vec![2]), "two open streams, {chain:?}");
-        upstream.release.notify_waiters();
+        upstream.release.cancel();
         for resp in [first, second] {
             within(resp.into_body().collect()).await.unwrap();
         }
@@ -468,4 +562,204 @@ async fn an_https_upstream_streams() {
     assert_eq!(gw.counts(), (1, vec![1]));
     drop(resp);
     eventually("disconnected", (0, vec![0]), || gw.counts()).await;
+}
+
+/// Slow requests sent at the same time go to different instances, and the
+/// counts are back at zero when they are done.
+#[tokio::test]
+async fn least_connections_spreads_slow_requests() {
+    let (a, a_addr) = Upstream::spawn(false).await;
+    let (b, b_addr) = Upstream::spawn(false).await;
+    let gw = Gateway::start(vec![plain("a", a_addr), plain("b", b_addr)], None).await;
+    let hits = || (a.hits.load(Ordering::SeqCst), b.hits.load(Ordering::SeqCst));
+    let requests: Vec<_> = (1..=4)
+        .map(|_| {
+            let handler = gw.handler.clone();
+            let req = gw.get("/slow");
+            tokio::spawn(async move { handler.handle(req).await })
+        })
+        .collect();
+    eventually("all sent", 4, || hits().0 + hits().1).await;
+    assert_eq!(hits(), (2, 2), "two requests each");
+    assert_eq!(gw.instances(), [2, 2]);
+    assert_eq!(gw.handler.in_flight_requests(), 4);
+    a.release.cancel();
+    b.release.cancel();
+    for request in requests {
+        let resp = within(request).await.unwrap().unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.into_body().collect().await.unwrap().to_bytes(), "{}");
+    }
+    assert_eq!(gw.instances(), [0, 0]);
+    assert_eq!(gw.handler.in_flight_requests(), 0);
+    assert_eq!(gw.requests.load(Ordering::Relaxed), 4, "the total stays");
+}
+
+/// Every kind of streamed response counts on its instance until its body ends,
+/// with and without a middleware chain.
+#[tokio::test]
+async fn an_instance_is_released_when_the_body_ends() {
+    for path in STREAMS {
+        for chain in [None, Some(Chain::Pass)] {
+            let case = format!("{path}, {chain:?}");
+            let (upstream, addr) = Upstream::spawn(false).await;
+            let gw = Gateway::start(vec![plain("u1", addr)], chain).await;
+            let resp = gw.open_path(path, true).await;
+            assert_eq!(gw.instances(), [1], "open, {case}");
+            assert_eq!(gw.handler.in_flight_requests(), 1, "open, {case}");
+            upstream.release.cancel();
+            within(resp.into_body().collect()).await.unwrap();
+            eventually(&format!("ended, {case}"), (0, vec![0]), || {
+                (gw.handler.in_flight_requests(), gw.instances())
+            })
+            .await;
+        }
+    }
+}
+
+/// A client that goes away releases the instance, whether it leaves in the
+/// middle of the body or before the upstream has answered.
+#[tokio::test]
+async fn an_instance_is_released_when_the_client_disconnects() {
+    for http2 in [false, true] {
+        for path in ["/download", "/pkg.Echo/Chat"] {
+            let (_upstream, addr) = Upstream::spawn(false).await;
+            let gw = Gateway::start(vec![plain("u1", addr)], None).await;
+            let resp = gw.open_path(path, http2).await;
+            assert_eq!(gw.instances(), [1], "{path}, http2: {http2}");
+            drop(resp);
+            eventually(&format!("{path}, http2: {http2}"), vec![0], || {
+                gw.instances()
+            })
+            .await;
+        }
+
+        let (_upstream, addr) = Upstream::spawn(false).await;
+        let gw = Arc::new(Gateway::start(vec![plain("u1", addr)], None).await);
+        let sender = Arc::clone(&gw);
+        let request = tokio::spawn(async move { sender.send("/slow", http2).await });
+        eventually("waiting for the upstream", vec![1], || gw.instances()).await;
+        request.abort();
+        eventually("left before the answer", (0, vec![0]), || {
+            (gw.handler.in_flight_requests(), gw.instances())
+        })
+        .await;
+    }
+}
+
+/// A middleware that answers itself, fails, or sends the request again leaves
+/// only what the client is still reading on the instance.
+#[tokio::test]
+async fn an_instance_is_released_when_a_middleware_drops_the_response() {
+    for path in STREAMS {
+        for (chain, open) in [(Chain::Replace, 0), (Chain::Fail, 0), (Chain::Retry, 1)] {
+            let (_upstream, addr) = Upstream::spawn(false).await;
+            let gw = Gateway::start(vec![plain("u1", addr)], Some(chain)).await;
+            let result = gw.handler.handle(gw.get(path)).await;
+            assert_eq!(gw.instances(), [open], "{path}, {chain:?}");
+            drop(result);
+            assert_eq!(gw.instances(), [0], "dropped, {path}, {chain:?}");
+            assert_eq!(gw.handler.in_flight_requests(), 0, "{path}, {chain:?}");
+        }
+    }
+}
+
+/// A response read into memory has nothing left to do upstream, so it stops
+/// counting before the client gets it.
+#[tokio::test]
+async fn a_buffered_response_is_not_counted() {
+    let (upstream, addr) = Upstream::spawn(false).await;
+    let gw = Gateway::start_with(vec![plain("u1", addr)], None, |handler| {
+        handler.set_response_streaming(false);
+    })
+    .await;
+    let handler = gw.handler.clone();
+    let req = gw.get("/download");
+    let request = tokio::spawn(async move { handler.handle(req).await });
+    eventually("reading the body", 1, || {
+        upstream.open.load(Ordering::SeqCst)
+    })
+    .await;
+    assert_eq!(gw.instances(), [1]);
+    upstream.release.cancel();
+    let resp = within(request).await.unwrap().unwrap();
+    assert_eq!(gw.instances(), [0]);
+    assert_eq!(gw.handler.in_flight_requests(), 1, "not sent yet");
+    drop(resp);
+    assert_eq!(gw.handler.in_flight_requests(), 0);
+}
+
+/// Retries count once, and a request that ends in an error or a timeout is
+/// not counted afterwards.
+#[tokio::test]
+async fn an_instance_is_released_after_retries_errors_and_timeouts() {
+    let (upstream, addr) = Upstream::spawn(false).await;
+    let gw = Gateway::start(vec![plain("u1", addr)], None).await;
+    let handler = gw.handler.clone();
+    let req = gw.get("/unavailable");
+    let request = tokio::spawn(async move { handler.handle(req).await });
+    let mut most = 0;
+    while !request.is_finished() {
+        most = most.max(gw.instances()[0]);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let resp = request.await.unwrap().unwrap();
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(upstream.hits.load(Ordering::SeqCst) > 1, "retried");
+    assert_eq!(most, 1, "counted once across the attempts");
+    drop(resp);
+    assert_eq!(gw.instances(), [0], "retried");
+
+    gw.router
+        .add_route(
+            RouteBuilder::new()
+                .method(http::Method::POST)
+                .path("/slow")
+                .upstream_name("up")
+                .timeout(Some(Duration::from_millis(100)))
+                .build()
+                .unwrap(),
+        )
+        .unwrap();
+    let timed_out = Request::post("/slow").body(Full::default()).unwrap();
+    let mut deadline = gw.get("/slow");
+    *deadline.method_mut() = http::Method::POST;
+    let headers = deadline.headers_mut();
+    headers.insert(header::CONTENT_TYPE, "application/grpc".parse().unwrap());
+    headers.insert("grpc-timeout", "100m".parse().unwrap());
+    for (case, req) in [("timeout", timed_out), ("gRPC deadline", deadline)] {
+        let _ = within(gw.handler.handle(req)).await.unwrap();
+        assert_eq!(gw.instances(), [0], "{case}");
+        assert_eq!(gw.handler.in_flight_requests(), 0, "{case}");
+    }
+
+    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let gw = Gateway::start(vec![plain("u1", addr)], None).await;
+    for path in ["/json", "/download", "/pkg.Echo/Chat"] {
+        let _ = gw.handler.handle(gw.get(path)).await;
+        assert_eq!(gw.instances(), [0], "unreachable, {path}");
+        assert_eq!(gw.handler.in_flight_requests(), 0, "unreachable, {path}");
+    }
+}
+
+/// A WebSocket counts on its instance until it closes.
+#[tokio::test]
+async fn an_instance_is_released_when_a_websocket_closes() {
+    let (_upstream, addr) = Upstream::spawn(false).await;
+    let gw = Gateway::start(vec![plain("u1", addr)], None).await;
+    let url = format!("ws://{}/ws", gw.addr);
+    let (socket, _) = within(tokio_tungstenite::connect_async(url)).await.unwrap();
+    assert_eq!(gw.instances(), [1]);
+    let handler = &gw.handler;
+    let counts = || {
+        (
+            handler.in_flight_requests(),
+            handler.active_ws_connections(),
+        )
+    };
+    assert_eq!(counts(), (1, 1));
+    drop(socket);
+    eventually("closed", ((0, 0), vec![0]), || (counts(), gw.instances())).await;
 }

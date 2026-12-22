@@ -44,7 +44,9 @@ upstreams:
 
 ### Least Connections
 
-Routes to the instance with the fewest active connections:
+Routes to the instance with the fewest requests in flight. A request counts from the moment the
+instance is picked until its response body ends, so slow requests, open streams and WebSockets
+weigh on an instance for as long as they last. On a tie the first instance wins:
 
 ```yaml
 upstreams:

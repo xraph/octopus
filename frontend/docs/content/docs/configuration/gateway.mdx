@@ -33,7 +33,7 @@ gateway:
 | `listen` | socket address | none | Address and port to bind, e.g. `0.0.0.0:8080`. **Required.** |
 | `workers` | integer | `0` | Worker threads. `0` means auto (derive from CPUs). |
 | `request_timeout` | duration | `30s` | Default bound on each upstream attempt: getting a connection, sending the request (for a streamed upload, the whole body) and receiving the response head. A route's `timeout` replaces it. Must be greater than zero. See [Request bodies](#request-bodies). |
-| `shutdown_timeout` | duration | `30s` | Graceful shutdown window to drain in-flight requests. |
+| `shutdown_timeout` | duration | `30s` | Longest a graceful shutdown waits for in-flight requests, open SSE streams and WebSockets included. It ends sooner when there are none. |
 | `pre_stop_delay` | duration | `5s` | Delay after SIGTERM before the listener stops accepting new connections. Gives Kubernetes time to mark the pod NotReady. Set to `0s` to disable (e.g. when a `preStop` hook owns the delay). |
 | `max_body_size` | integer (bytes) | `10485760` (10 MiB) | Maximum request body size, enforced whether the body is buffered or streamed. A `Content-Length` over the limit gets `413` before anything is forwarded; a body without one is counted as it streams. `gateway.request_limits.max_body_size` overrides it. Must be greater than zero. See [Request bodies](#request-bodies). |
 | `stream_request_bodies` | boolean | `true` | Stream request bodies larger than `request_buffer_size`, or of unknown length, to the upstream instead of reading them into memory. `false` buffers every body, as earlier releases did. |
