@@ -12,6 +12,10 @@ route's requirements and any global rules. Authorization runs only when there is
 auth context; if the route has no auth-related fields, the principal proceeds with no additional
 checks beyond authentication.
 
+A route that sets `require_roles`, `require_scopes` or `authz_rule` refuses a request without
+credentials with `401`, whether or not `auth.global_enforce` is on. Global rules alone do not: they
+apply to authenticated requests only.
+
 A denial returns `403 forbidden` with the reason and the principal's roles and scopes in the JSON
 body.
 

@@ -39,6 +39,14 @@ For each request the middleware runs the following steps:
 <Steps>
 
 <Step>
+### Remove identity headers sent by the client
+
+The headers that carry the caller's identity upstream (see
+[below](#injected-upstream-headers)) are removed from the incoming request. This
+happens first, so it covers `OPTIONS`, skipped paths and `skip_auth` routes too.
+</Step>
+
+<Step>
 ### Skip `OPTIONS`
 
 `OPTIONS` (CORS preflight) requests bypass auth entirely and pass through.
@@ -64,7 +72,9 @@ is injected into request extensions by the handler before the chain runs.
 
 The provider is the route's `auth_provider` if set, otherwise
 `auth.default_provider`. If neither resolves to a provider:
-- with `global_enforce: true`, the request fails with `500 configuration_error`;
+- with `global_enforce: true`, or on a route that sets `require_roles`,
+  `require_scopes` or `authz_rule`, the request fails with
+  `500 configuration_error`;
 - otherwise it passes through.
 </Step>
 
@@ -104,6 +114,12 @@ forwarded upstream. The header names are configurable via `auth.*`:
 | `auth.roles_header` | `X-Auth-Roles` | Comma-separated roles (omitted if empty) |
 | `auth.scopes_header` | `X-Auth-Scopes` | Comma-separated scopes (omitted if empty) |
 
+An upstream can trust these headers for requests that come through the gateway:
+whatever the client sent under those names is removed, in any case and with `_` in
+place of `-`. When there is no principal, or it has no roles or scopes, the header
+is absent. To pass on an identity set by a proxy in front of Octopus, use header
+names other than the three configured here.
+
 The middleware also stores an identity-based rate-limit key
 (`user:<principal-id>`) in request extensions for a downstream rate limiter.
 
@@ -120,10 +136,10 @@ included when known):
 
 | Status | `error` | Cause |
 | --- | --- | --- |
-| `401` | `unauthorized` | Failed credentials, or missing credentials while `global_enforce: true` |
+| `401` | `unauthorized` | Failed credentials, or missing credentials while `global_enforce: true` or on a route with `require_roles`, `require_scopes` or `authz_rule` |
 | `403` | `forbidden` | Authenticated but authorization denied (roles/scopes/rule) |
 | `500` | `auth_error` | The provider errored while validating |
-| `500` | `configuration_error` | `global_enforce` on, but no provider could be selected |
+| `500` | `configuration_error` | `global_enforce` on, or the route has role, scope or rule requirements, but no provider could be selected |
 
 For `401` responses, a `WWW-Authenticate` challenge is added based on the
 provider type: `Bearer` for JWT/OIDC/forward-auth, `ApiKey` for API-key
@@ -131,9 +147,11 @@ providers, and none for mTLS.
 
 <Callout type="info" title="Behavior without enforcement">
   With `global_enforce: false`, a request that presents *no* credentials passes
-  through unauthenticated (the upstream sees no principal headers). Only invalid
-  credentials produce `401`. Set `global_enforce: true` to require authentication
-  on every non-skipped route.
+  through unauthenticated (the upstream sees no principal headers), unless the
+  route sets `require_roles`, `require_scopes` or `authz_rule`: those routes
+  answer `401`. Naming an `auth_provider` on a route selects how callers are
+  checked and does not by itself require credentials. Set `global_enforce: true`
+  to require authentication on every non-skipped route.
 </Callout>
 
 ## Configuration

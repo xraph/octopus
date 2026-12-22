@@ -284,6 +284,23 @@ async fn a_caller_without_the_required_role_is_refused() {
     gw.stop().await;
 }
 
+/// Without `global_enforce`, a route that requires a role still refuses a
+/// caller with no token.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_required_role_needs_a_token_without_global_enforce() {
+    let (upstream, addr) = Upstream::spawn().await;
+    let config = CONFIG.replace("global_enforce: true", "global_enforce: false");
+    let gw = Gateway::start(addr, "", &config).await;
+    let mut statuses = Vec::new();
+    for kind in ALL {
+        let (status, _) = head(kind, request(kind, gw.addr, "staff", None)).await;
+        statuses.push((kind, status));
+    }
+    assert_eq!(statuses, ALL.map(|kind| (kind, StatusCode::UNAUTHORIZED)));
+    assert_eq!(upstream.hits(), 0);
+    gw.stop().await;
+}
+
 /// A route's rate limit counts streamed requests.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_route_rate_limit_applies() {

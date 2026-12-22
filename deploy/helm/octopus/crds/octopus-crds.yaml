@@ -213,7 +213,10 @@ spec:
                 nullable: true
                 type: string
               authProvider:
-                description: Named auth provider to enforce.
+                description: |-
+                  Named auth provider that checks callers' credentials. Does not require
+                  credentials by itself: `requireRoles`, `requireScopes`, `authzRule` or
+                  the gateway's `auth.global_enforce` do.
                 nullable: true
                 type: string
               authzRule:
@@ -621,7 +624,10 @@ spec:
               (typically a standard Gateway API `HTTPRoute`/`Gateway`).
             properties:
               authProvider:
-                description: Auth provider to enforce on the target's routes.
+                description: |-
+                  Auth provider that checks callers' credentials on the target's routes.
+                  Does not require credentials by itself: a route's `requireRoles`,
+                  `requireScopes` or `authzRule`, or the gateway's `auth.global_enforce`, do.
                 nullable: true
                 type: string
               overrideRoute:

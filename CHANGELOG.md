@@ -6,6 +6,15 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 
 ### Security
 
+- A route with `require_roles`, `require_scopes` or `authz_rule` now refuses a request without credentials (`401`) when `auth.global_enforce` is off. Until now the requirement was only checked for callers that sent a token: with `require_roles: [admin]`, a wrong token got `401`, a valid one without the role `403`, and no token at all reached the upstream. With `global_enforce: true` such requests were already refused.
+- The identity headers (`auth.principal_header`, `roles_header` and `scopes_header`; `X-Auth-Principal`, `X-Auth-Roles` and `X-Auth-Scopes` by default) are removed from every incoming request before authentication, on `OPTIONS`, `skip_paths` and `skip_auth` routes too. A client could send its own: they reached the upstream unchanged on requests without a principal, and a principal without roles or scopes kept whatever the client had put in those two. Spellings with `_` for `-` are removed as well, since CGI and WSGI upstreams read both as the same header.
+
+  What to check when upgrading, for both:
+  - A route that has role, scope or rule requirements and was meant to be open to anonymous callers needs `skip_auth: true`, which turns the requirements off too.
+  - If such a route has neither an `auth_provider` nor an `auth.default_provider`, nobody can meet its requirements and it answers `500 configuration_error`, as it does with `global_enforce`.
+  - Naming an `auth_provider` on a route does not by itself require a token, as before. Use `global_enforce`, or a role, scope or rule.
+  - If a proxy in front of Octopus sets these headers for your upstreams, use other names for one of the two.
+  - A gateway with no `auth_providers` and without `global_enforce` runs no authentication layer. As before, it checks no route requirements and passes these headers on.
 - WebSocket upgrades, SSE requests and gRPC calls skipped authentication. The gateway sent them to the upstream before it looked up the route's auth settings and ran the middleware chain, so token checks, role, scope and policy rules, per-route rate limits, script plugins and the Host/SNI check never saw them. Adding `Accept: text/event-stream`, or `Upgrade: websocket`, or a `Content-Type` of `application/grpc` to a request was enough to reach a protected route with no token. All three now pass the same checks as any other request before the upstream is contacted, and still stream. Every earlier version that proxies these requests is affected; upstreams that check tokens themselves were still protected by that check.
 
   What to check when upgrading:
