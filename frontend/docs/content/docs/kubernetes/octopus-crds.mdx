@@ -74,7 +74,7 @@ discovered service). One route is produced per method.
 | `priority` | int32 | `0` | Higher wins on identical path collisions. |
 | `stripPrefix` | string | _(unset)_ | Strip this prefix before proxying. |
 | `addPrefix` | string | _(unset)_ | Add this prefix before proxying. |
-| `authProvider` | string | _(unset)_ | Named auth provider to enforce. |
+| `authProvider` | string | _(unset)_ | Named auth provider that checks callers' credentials. Does not require credentials by itself; see [below](#requiring-credentials). |
 | `skipAuth` | bool | `false` | Skip authentication for this route. |
 | `requireRoles` | string[] | `[]` | Required roles. |
 | `requireScopes` | string[] | `[]` | Required scopes. |
@@ -106,6 +106,14 @@ spec:
     windowSeconds: 60
   plugins: ["request-id"]
 ```
+
+### Requiring credentials
+
+`authProvider` selects how callers are checked. A caller with a wrong token is refused, but one that
+sends no token still reaches the upstream. To refuse those too, set `requireRoles`, `requireScopes`
+or `authzRule` on the route, or `auth.global_enforce: true` in the
+[gateway configuration](/docs/configuration/auth), which covers every route without `skipAuth`. The
+same goes for a provider set by an `OctopusPolicy` or inherited from a gateway's `defaultPolicy`.
 
 ### Convention (subdomain routing)
 
@@ -180,7 +188,7 @@ the target's inline settings; otherwise it only fills gaps ("default" semantics)
 | Field | Type | Default | Description |
 |-------|------|---------|-------------|
 | `targetRef` | object | (required) | The resource to attach to: `group`, `kind`, `name`, optional `sectionName`. |
-| `authProvider` | string | _(unset)_ | Auth provider to enforce on the target's routes. |
+| `authProvider` | string | _(unset)_ | Auth provider that checks callers' credentials on the target's routes. Does not require credentials by itself; see [Requiring credentials](#requiring-credentials). |
 | `plugins` | string[] | `[]` | Ordered plugin chain to apply. |
 | `rateLimit` | object | _(unset)_ | Rate limit to apply (`requests`, `windowSeconds`). |
 | `scriptRef` | string | _(unset)_ | Reference to a Rhai script. |

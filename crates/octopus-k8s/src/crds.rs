@@ -175,7 +175,9 @@ pub struct OctopusRouteSpec {
     /// Add this prefix before proxying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add_prefix: Option<String>,
-    /// Named auth provider to enforce.
+    /// Named auth provider that checks callers' credentials. Does not require
+    /// credentials by itself: `requireRoles`, `requireScopes`, `authzRule` or
+    /// the gateway's `auth.global_enforce` do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_provider: Option<String>,
     /// Skip authentication for this route.
@@ -341,7 +343,9 @@ pub struct OctopusUpstreamSpec {
 pub struct OctopusPolicySpec {
     /// The resource this policy attaches to.
     pub target_ref: PolicyTargetRef,
-    /// Auth provider to enforce on the target's routes.
+    /// Auth provider that checks callers' credentials on the target's routes.
+    /// Does not require credentials by itself: a route's `requireRoles`,
+    /// `requireScopes` or `authzRule`, or the gateway's `auth.global_enforce`, do.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth_provider: Option<String>,
     /// Ordered plugin chain to apply.
