@@ -44,7 +44,7 @@
   "devDependencies": {
     "@types/vscode": "^1.75.0",
     "typescript": "^5.0.0",
-    "esbuild": "^0.20.0"
+    "esbuild": "^0.25.0"
   },
   "scripts": {
     "build": "npm run copy-schemas && esbuild src/extension.ts --bundle --outfile=out/extension.js --external:vscode --format=cjs --platform=node",

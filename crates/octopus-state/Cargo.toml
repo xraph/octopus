@@ -21,7 +21,12 @@ tracing = "0.1"
 redis = { version = "0.27", features = ["tokio-comp", "connection-manager"], optional = true }
 
 # PostgreSQL backend (optional)
-sqlx = { version = "0.8", features = ["postgres", "runtime-tokio-rustls", "json", "chrono"], optional = true }
+# `json`, `chrono`, `any` and `migrate` on `sqlx` name its MySQL and SQLite
+# drivers, which puts them, `rsa` and `libsqlite3-sys` in Cargo.lock although
+# they are never built. So take no default features, and enable `json` and
+# `chrono` on the Postgres driver itself.
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls"], optional = true }
+sqlx-postgres = { version = "0.8", default-features = false, features = ["json", "chrono"], optional = true }
 
 # Utilities
 uuid = { version = "1.6", features = ["v4", "serde"] }
@@ -35,7 +40,7 @@ tokio-test = "0.4"
 default = ["inmemory"]
 inmemory = []
 redis-backend = ["redis"]
-postgres-backend = ["sqlx"]
+postgres-backend = ["sqlx", "dep:sqlx-postgres"]
 hybrid = ["redis"]
 all = ["inmemory", "redis-backend", "postgres-backend", "hybrid"]
 
