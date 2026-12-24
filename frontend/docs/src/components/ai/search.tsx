@@ -32,14 +32,19 @@ function useChatContext() {
 }
 
 function SearchAIActions() {
-  const { messages, status, setMessages, regenerate } = useChatContext();
+  const { messages, status, setMessages, regenerate, clearError } =
+    useChatContext();
   const isLoading = status === 'streaming';
+  // a question that failed has no answer after it, but can still be retried
+  const canRetry =
+    status === 'error' ||
+    (!isLoading && messages.at(-1)?.role === 'assistant');
 
   if (messages.length === 0) return null;
 
   return (
     <>
-      {!isLoading && messages.at(-1)?.role === 'assistant' && (
+      {canRetry && (
         <button
           type="button"
           className={cn(
@@ -64,7 +69,10 @@ function SearchAIActions() {
             className: 'rounded-full',
           }),
         )}
-        onClick={() => setMessages([])}
+        onClick={() => {
+          setMessages([]);
+          clearError();
+        }}
       >
         Clear Chat
       </button>
@@ -336,6 +344,15 @@ export function AISearchTrigger() {
                   .map((item) => (
                     <Message key={item.id} message={item} />
                   ))}
+                {chat.status === 'error' && (
+                  <p
+                    role="alert"
+                    className="rounded-lg border p-3 text-sm text-fd-muted-foreground"
+                  >
+                    Something went wrong while answering. Retry, or ask again
+                    later.
+                  </p>
+                )}
               </div>
             </List>
           </div>

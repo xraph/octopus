@@ -1,4 +1,5 @@
 import type { Metadata } from 'next';
+import { notFound } from 'next/navigation';
 import { type ComponentProps, type FC, type ReactNode } from 'react';
 import * as Twoslash from 'fumadocs-twoslash/ui';
 import { Callout } from 'fumadocs-ui/components/callout';
@@ -25,8 +26,6 @@ import { LLMCopyButton, ViewOptions } from '@/components/ai/page-actions';
 import * as path from 'node:path';
 import { Banner } from 'fumadocs-ui/components/banner';
 import { DocsPage } from 'fumadocs-ui/page';
-import { NotFound } from '@/components/not-found';
-import { getSuggestions } from './suggestions';
 
 function PreviewRenderer({ preview }: { preview: string }): ReactNode {
   if (preview && preview in Preview) {
@@ -46,8 +45,7 @@ export default async function Page(props: PageProps<'/docs/[[...slug]]'>) {
   const slug = params.slug ?? [];
   const page = source.getPage(slug);
 
-  if (!page)
-    return <NotFound getSuggestions={() => getSuggestions(slug.join(' '))} />;
+  if (!page) notFound();
 
   const { body: Mdx, toc, lastModified, preview } = page.data;
 
