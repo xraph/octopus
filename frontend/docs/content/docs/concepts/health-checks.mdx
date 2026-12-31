@@ -11,13 +11,14 @@ Octopus can monitor upstream health and remove unhealthy instances from rotation
 Health checks are configured per upstream under `health_check`. Required fields
 are `type` (`http`, `tcp`, or `grpc`), `interval`, and `timeout`.
 
-<Callout type="warn" title="Wired on the operator path">
-  Active health checking is wired into the live runtime on the
-  Kubernetes/operator-driven path. For upstreams registered from a **static
-  config file**, the `health_check` block is parsed and validated but not yet
-  enforced. See [Upstreams](/docs/configuration/upstreams). Inside Kubernetes,
-  endpoint readiness from EndpointSlice discovery also drives instance health —
-  see [Kubernetes discovery](/docs/kubernetes/discovery).
+<Callout type="warn" title="Not enforced yet">
+  The `health_check` block is parsed and validated, but the gateway does not run
+  the checks yet, for upstreams from a config file or from the Kubernetes
+  operator. This page describes what the block is for. Inside Kubernetes,
+  discovery leaves out endpoints that are not ready by default; see
+  [Kubernetes discovery](/docs/kubernetes/discovery). An instance that stops
+  answering is taken out of rotation by its
+  [circuit breaker](/docs/concepts/circuit-breaker).
 </Callout>
 
 ## Types
@@ -74,8 +75,8 @@ upstreams:
 
 `healthy_threshold` (default `2`) is the number of consecutive successes before
 an instance is marked healthy; `unhealthy_threshold` (default `3`) is the number
-of consecutive failures before it is marked unhealthy. The gateway actively polls
-each instance every `interval`, failing a check after `timeout`.
+of consecutive failures before it is marked unhealthy. `interval` is the
+time between two checks of an instance, and a check fails after `timeout`.
 
 ## Health States
 

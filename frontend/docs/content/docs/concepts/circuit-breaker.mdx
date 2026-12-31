@@ -17,11 +17,36 @@ Closed → Failures → Open → Timeout → Half-Open → Success → Closed
                      └──────── Failures ───────────┘
 ```
 
+Every upstream **instance** has a breaker of its own.
+
 ### States
 
 1. **Closed**: Normal operation, requests pass through
-2. **Open**: Failures exceeded threshold, requests fail fast
-3. **Half-Open**: Testing if service recovered
+2. **Open**: Failures reached the threshold, the instance gets no requests
+3. **Half-Open**: Up to 5 requests go through to test whether the instance recovered
+
+With the built-in settings a half-open circuit closes at the third success, and opens again for
+another timeout at the third failure. A request whose client leaves before the instance answers
+does not count, and another one takes its place.
+
+A request fails when the instance does not answer it: the connection breaks or the attempt times
+out. An answer counts as a success whatever its status, `5xx` included. A request the gateway
+retried counts once, by how its last attempt went.
+
+### With several instances
+
+The load balancer passes over instances whose circuit is open, whatever the `lb_policy`, and
+spreads the requests over the others. An instance that is being tested gets its share until its
+test requests are used up. Clients get `503 Service Unavailable` only when no instance of the
+upstream can take the request.
+
+WebSockets, SSE streams and gRPC calls are kept from an instance while its circuit is open too, but
+they do not count towards the breaker. Once the timeout is over the instance gets its share of them
+again, even if it is still broken, until ordinary requests have tested it and opened the circuit
+again. When every circuit of the upstream is open, they are still tried.
+
+Breakers go by the instance's `id` across the whole gateway: give instances of different upstreams
+different ids, or they share one.
 
 ## Configuration
 
@@ -47,11 +72,11 @@ upstreams:
 | `min_requests` | integer | Minimum requests in the window before it can trip. |
 | `timeout` | duration | How long the breaker stays open before probing. |
 
-<Callout type="warn" title="Wired on the operator path">
-  The `circuit_breaker` block is parsed and validated everywhere, but it is only
-  wired into a live breaker on the Kubernetes/operator-driven path. For upstreams
-  registered from a **static config file**, it is not yet enforced. See
-  [Upstreams](/docs/configuration/upstreams).
+<Callout type="warn" title="Not configurable yet">
+  The `circuit_breaker` block is parsed and validated, but its values are not
+  used yet. Every instance has a breaker with the built-in settings: it opens
+  when at least 50% of 10 or more requests failed, counted since the circuit
+  last closed, and stays open for 30 seconds.
 </Callout>
 
 ## Monitoring
@@ -84,11 +109,12 @@ routes:
     upstream: payment-service
 ```
 
-Once payment-service exceeds a 50% error rate over at least 20 requests:
-- Circuit opens
-- Requests fail fast without hitting the upstream
-- After 30s, the circuit probes again (half-open)
-- If probes succeed, the circuit closes
+With the built-in settings, once at least half of 10 or more requests to `payment-1` have failed:
+- Its circuit opens
+- Requests go to the other instances. Here there are none, so they get `503` without hitting the
+  upstream
+- After 30s, a few requests test the instance (half-open)
+- If they succeed, the circuit closes
 
 ## See Also
 

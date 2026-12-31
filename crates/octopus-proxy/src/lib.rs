@@ -46,7 +46,7 @@ pub use metrics::{
     CircuitBreakerMetrics, PoolMetrics, ProxyMetrics, RequestTracker, RetryMetrics, TlsMetrics,
 };
 pub use pool::{ConnectionPool, Http2Pool, PoolConfig, PoolStats, PooledConnection, UpstreamKey};
-pub use proxy::{HttpProxy, ProxyConfig};
+pub use proxy::{Admission, HttpProxy, ProxyConfig};
 pub use ratelimit::{
     InMemoryRateLimiter, RateLimitConfig, RateLimitKeyBuilder, RateLimitResult, RateLimiter,
 };
@@ -64,7 +64,7 @@ pub mod prelude {
     pub use crate::limits::{LimitedBody, ProxyLimits};
     pub use crate::metrics::{ProxyMetrics, RequestTracker};
     pub use crate::pool::{ConnectionPool, PoolConfig, PoolStats};
-    pub use crate::proxy::{HttpProxy, ProxyConfig};
+    pub use crate::proxy::{Admission, HttpProxy, ProxyConfig};
     pub use crate::retry::{BackoffStrategy, RetryContext, RetryPolicy};
     pub use crate::timeout::{TimeoutConfig, TimeoutContext, TimeoutOperation};
     pub use crate::tls::TlsConfig;

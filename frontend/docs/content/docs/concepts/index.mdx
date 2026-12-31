@@ -93,8 +93,9 @@ graph TD
 <Callout type="info" title="Not every box is enforced today">
   The auth gateway runs only when auth providers are configured (or global
   enforcement is on). Per-route rate limiting and CORS are parsed but not
-  enforced in the live chain, and health checks and circuit breaking are wired
-  on the Kubernetes operator path. See the notes on each concept page below.
+  enforced in the live chain, and there are no active health checks yet.
+  Circuit breaking works with built-in settings. See the notes on each concept
+  page below.
 </Callout>
 
 ## Key Components
@@ -143,9 +144,9 @@ operator. See [Load Balancing](/docs/concepts/load-balancing).
 
 ### 6. Health Tracker
 
-Monitors upstream health with active checks (HTTP, TCP, gRPC). Active health
-checking and circuit breaking are wired on the operator-driven path; on the
-static-config path they are parsed and validated but not yet enforced. See
+Monitors upstream health with active checks (HTTP, TCP, gRPC). The checks
+are not wired into the live runtime yet: `health_check` is parsed and validated
+only. Every instance does have a circuit breaker, with built-in settings. See
 [Health Checks](/docs/concepts/health-checks) and [Circuit Breaker](/docs/concepts/circuit-breaker).
 
 ### 7. Plugin System
@@ -198,7 +199,7 @@ consumed at request time. See [Plugins](/docs/concepts/plugins) and [Plugins & S
 
 ### 6. Production Ready
 
-- Health checks
+- Health probes for the gateway
 - Circuit breakers
 - Graceful shutdown
 - Error handling
@@ -221,7 +222,7 @@ routes:
 - Connection management
 - Request routing
 - Load balancing
-- Health checking
+- Circuit breaking
 - Error handling
 - Metrics collection
 ```

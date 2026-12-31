@@ -196,7 +196,7 @@ placeholder body, and the upstream's body follows. See
 | `413 Payload Too Large` | The body exceeds `max_body_size`, by `Content-Length` or as counted while reading or streaming it. |
 | `421 Misdirected Request` | Host disagrees with the negotiated TLS SNI (anti-spoofing). |
 | `502 Bad Gateway` | Upstream connection or proxy error. |
-| `503 Service Unavailable` | No healthy upstream instance available. |
+| `503 Service Unavailable` | No healthy upstream instance available, or the [circuit breaker](/docs/concepts/circuit-breaker) of every one is open. |
 
 ## Related
 

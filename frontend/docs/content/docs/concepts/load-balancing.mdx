@@ -122,8 +122,8 @@ upstreams:
 
 ## Health-Aware Load Balancing
 
-When active health checking is wired (operator path), only healthy instances
-receive traffic and unhealthy instances are removed from rotation:
+Active health checks are not enforced yet (see [Health Checks](/docs/concepts/health-checks)). Once
+they are, only healthy instances will receive traffic:
 
 ```yaml
 upstreams:
@@ -139,6 +139,9 @@ upstreams:
         host: 10.0.0.11
         port: 8080
 ```
+
+An instance whose [circuit breaker](/docs/concepts/circuit-breaker) is open is passed over today,
+with every policy, until the breaker lets requests through again.
 
 ## See Also
 

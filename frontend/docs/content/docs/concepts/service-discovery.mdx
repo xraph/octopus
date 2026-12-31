@@ -112,17 +112,16 @@ Two distinct mechanisms populate the gateway inside Kubernetes — keep them
 separate:
 
 - **Discovery** (a FARP `kubernetes` backend) populates **upstream instances**
-  from the `discovery.k8s.io/v1` EndpointSlice API. Endpoint `ready` conditions
-  map to instance health. See [Kubernetes discovery](/docs/kubernetes/discovery).
-- **The operator** programs **routes** from Gateway API / Octopus CRDs. It is
-  also the path on which load-balancing policy, health checks, and circuit
-  breakers are wired into live behavior. See [Operator](/docs/kubernetes/operator).
+  from the `discovery.k8s.io/v1` EndpointSlice API. Endpoints that
+  are not ready are left out by default. See [Kubernetes discovery](/docs/kubernetes/discovery).
+- **The operator** programs **routes** from Gateway API / Octopus CRDs. See
+  [Operator](/docs/kubernetes/operator).
 
 <Callout type="warn">
-  Load-balancing policy, active health checks, and circuit breaking are wired on
-  the Kubernetes/operator-driven path. For upstreams registered from a **static
-  config file**, those fields are parsed and validated but not yet enforced —
-  static balancing falls back to round-robin. See
+  There are no active health checks yet: `health_check` in a config file is
+  parsed and validated only. In Kubernetes, discovery leaves out endpoints that
+  are not ready, unless `include_not_ready` is set. Circuit breaking applies to every instance, with built-in
+  settings. See
   [Upstreams](/docs/configuration/upstreams).
 </Callout>
 

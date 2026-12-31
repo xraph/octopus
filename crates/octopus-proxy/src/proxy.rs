@@ -9,7 +9,7 @@ use http::{Request, Response, Uri};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use octopus_core::{Error, Result, UpstreamInstance};
-use octopus_health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig};
+use octopus_health::circuit_breaker::{CircuitBreaker, CircuitBreakerConfig, CircuitBreakerPermit};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::sleep;
@@ -42,6 +42,33 @@ impl Default for ProxyConfig {
             upstream_headers: Vec::new(),
             enable_circuit_breaker: true,
             enable_retry: true,
+        }
+    }
+}
+
+/// Leave to send one request to the instance it was given for, from
+/// [`HttpProxy::admit`].
+///
+/// The `*_admitted` methods of [`HttpProxy`] take it and record how the
+/// request went. Dropping it, before or while the request is sent, records
+/// nothing and lets another request probe a half-open circuit.
+#[derive(Debug)]
+#[must_use = "dropping an admission gives it back"]
+pub struct Admission {
+    /// `None` with the circuit breaker turned off.
+    permit: Option<CircuitBreakerPermit>,
+}
+
+impl Admission {
+    fn success(self) {
+        if let Some(permit) = self.permit {
+            permit.success();
+        }
+    }
+
+    fn failure(self) {
+        if let Some(permit) = self.permit {
+            permit.failure();
         }
     }
 }
@@ -114,31 +141,59 @@ impl HttpProxy {
         self
     }
 
+    /// Whether [`admit`](Self::admit) would let a request to `upstream`
+    /// through now. Takes nothing: another request may get there first.
+    pub fn is_available(&self, upstream: &UpstreamInstance) -> bool {
+        !self.config.enable_circuit_breaker || self.circuit_breaker.is_available(&upstream.id)
+    }
+
+    /// Ask the circuit breaker of `upstream` to let one request through.
+    /// `None` means it refuses, and another instance may still accept.
+    pub fn admit(&self, upstream: &UpstreamInstance) -> Option<Admission> {
+        let permit = if self.config.enable_circuit_breaker {
+            Some(self.circuit_breaker.try_acquire(&upstream.id)?)
+        } else {
+            None
+        };
+        Some(Admission { permit })
+    }
+
+    /// [`admit`](Self::admit) for a caller with no other instance to try.
+    fn admit_or_reject(&self, upstream: &UpstreamInstance) -> Result<Admission> {
+        self.admit(upstream).ok_or_else(|| {
+            warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
+            Error::CircuitBreakerOpen(upstream.id.clone())
+        })
+    }
+
     /// Proxy a request to an upstream instance with resilience (circuit breaker only)
     ///
     /// Note: Retry logic is currently disabled due to request body cloning limitations.
     /// In production, implement request buffering for idempotent retries.
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
     pub async fn proxy_resilient(
         &self,
         req: Request<Body>,
         upstream: &UpstreamInstance,
     ) -> Result<Response<Incoming>> {
-        // Check circuit breaker first
-        if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
-            warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
-            return Err(Error::CircuitBreakerOpen(upstream.id.clone()));
-        }
+        let admission = self.admit_or_reject(upstream)?;
+        self.proxy_resilient_admitted(req, upstream, admission)
+            .await
+    }
 
-        // Execute the request
+    /// [`proxy_resilient`](Self::proxy_resilient) for a request that `upstream`
+    /// has already [admitted](Self::admit).
+    #[instrument(name = "proxy_resilient", skip(self, req, admission), fields(upstream = %upstream.id))]
+    pub async fn proxy_resilient_admitted(
+        &self,
+        req: Request<Body>,
+        upstream: &UpstreamInstance,
+        admission: Admission,
+    ) -> Result<Response<Incoming>> {
         let result = self.proxy(req, upstream).await;
 
-        // Update circuit breaker based on result
-        if self.config.enable_circuit_breaker {
-            match &result {
-                Ok(_) => self.circuit_breaker.record_success(&upstream.id),
-                Err(_) => self.circuit_breaker.record_failure(&upstream.id),
-            }
+        match &result {
+            Ok(_) => admission.success(),
+            Err(_) => admission.failure(),
         }
 
         result
@@ -246,19 +301,28 @@ impl HttpProxy {
     /// The circuit breaker records the outcome when the response head
     /// arrives; a body that fails afterwards does not count against the
     /// upstream.
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
     pub async fn proxy_with_retry_unbuffered(
         &self,
         req: Request<Full<Bytes>>,
         upstream: &UpstreamInstance,
         timeout: Option<Duration>,
     ) -> Result<Response<Incoming>> {
+        let admission = self.admit_or_reject(upstream)?;
+        self.proxy_with_retry_admitted(req, upstream, timeout, admission)
+            .await
+    }
+
+    /// [`proxy_with_retry_unbuffered`](Self::proxy_with_retry_unbuffered) for
+    /// a request that `upstream` has already [admitted](Self::admit).
+    #[instrument(name = "proxy_with_retry_unbuffered", skip(self, req, admission), fields(upstream = %upstream.id))]
+    pub async fn proxy_with_retry_admitted(
+        &self,
+        req: Request<Full<Bytes>>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+        admission: Admission,
+    ) -> Result<Response<Incoming>> {
         let timeout = timeout.unwrap_or_else(|| self.client.timeout());
-        // Check circuit breaker first
-        if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
-            warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
-            return Err(Error::CircuitBreakerOpen(upstream.id.clone()));
-        }
 
         // Save request parts for cloning across attempts
         let (parts, body) = req.into_parts();
@@ -348,9 +412,7 @@ impl HttpProxy {
                     // Success or non-retryable status
                     debug!(status = status.as_u16(), "Received response from upstream");
 
-                    if self.config.enable_circuit_breaker {
-                        self.circuit_breaker.record_success(&upstream.id);
-                    }
+                    admission.success();
                     return Ok(response);
                 }
                 Err(e) => {
@@ -374,9 +436,7 @@ impl HttpProxy {
                     }
 
                     // Non-retryable error
-                    if self.config.enable_circuit_breaker {
-                        self.circuit_breaker.record_failure(&upstream.id);
-                    }
+                    admission.failure();
                     return Err(e);
                 }
             }
@@ -384,9 +444,6 @@ impl HttpProxy {
 
         // Unreachable: the last attempt is never retryable, so the loop
         // always returns from inside. Kept for a zero-attempt policy.
-        if self.config.enable_circuit_breaker {
-            self.circuit_breaker.record_failure(&upstream.id);
-        }
         Err(Error::Internal(
             "Retry loop completed with no result".to_string(),
         ))
@@ -422,18 +479,27 @@ impl HttpProxy {
     ///
     /// The circuit breaker records the outcome when the response head
     /// arrives, as for [`proxy_with_retry_unbuffered`](Self::proxy_with_retry_unbuffered).
-    #[instrument(skip(self, req), fields(upstream = %upstream.id))]
     pub async fn proxy_streaming_unbuffered(
         &self,
         req: Request<StreamingBody>,
         upstream: &UpstreamInstance,
         timeout: Option<Duration>,
     ) -> Result<Response<Incoming>> {
-        if self.config.enable_circuit_breaker && !self.circuit_breaker.allow_request(&upstream.id) {
-            warn!(upstream = %upstream.id, "Circuit breaker is OPEN, rejecting request");
-            return Err(Error::CircuitBreakerOpen(upstream.id.clone()));
-        }
+        let admission = self.admit_or_reject(upstream)?;
+        self.proxy_streaming_admitted(req, upstream, timeout, admission)
+            .await
+    }
 
+    /// [`proxy_streaming_unbuffered`](Self::proxy_streaming_unbuffered) for a
+    /// request that `upstream` has already [admitted](Self::admit).
+    #[instrument(name = "proxy_streaming_unbuffered", skip(self, req, admission), fields(upstream = %upstream.id))]
+    pub async fn proxy_streaming_admitted(
+        &self,
+        req: Request<StreamingBody>,
+        upstream: &UpstreamInstance,
+        timeout: Option<Duration>,
+        admission: Admission,
+    ) -> Result<Response<Incoming>> {
         let timeout = timeout.unwrap_or_else(|| self.client.timeout());
         let progress = req.body().progress();
         let mut req = req;
@@ -456,14 +522,12 @@ impl HttpProxy {
             )
             .await;
 
-        if self.config.enable_circuit_breaker {
-            match &result {
-                Ok(_) => self.circuit_breaker.record_success(&upstream.id),
-                // A body the client broke off, or one over the size limit, says
-                // nothing about the upstream's health.
-                Err(_) if progress.outcome().is_client_side_failure() => {}
-                Err(_) => self.circuit_breaker.record_failure(&upstream.id),
-            }
+        match &result {
+            Ok(_) => admission.success(),
+            // A body the client broke off, or one over the size limit, says
+            // nothing about the upstream's health.
+            Err(_) if progress.outcome().is_client_side_failure() => drop(admission),
+            Err(_) => admission.failure(),
         }
 
         result
@@ -679,5 +743,110 @@ mod tests {
         let pool = Arc::new(ConnectionPool::new(PoolConfig::default()));
         let proxy = HttpProxy::with_pool(pool, ProxyConfig::default());
         assert!(!proxy.config().preserve_host);
+    }
+
+    const PATHS: [&str; 3] = ["resilient", "retry", "streaming"];
+
+    /// Send one request to `upstream` through `path`, and return the error it
+    /// ends in: these upstreams never answer.
+    async fn send(proxy: &HttpProxy, path: &str, upstream: &UpstreamInstance) -> Error {
+        let body = Full::new(Bytes::from_static(b"hello"));
+        let result = match path {
+            "resilient" => proxy.proxy_resilient(Request::new(body), upstream).await,
+            "retry" => {
+                proxy
+                    .proxy_with_retry_unbuffered(Request::new(body), upstream, None)
+                    .await
+            }
+            _ => {
+                let body = StreamingBody::new(crate::body::box_body(body), None);
+                proxy
+                    .proxy_streaming_unbuffered(Request::new(body), upstream, None)
+                    .await
+            }
+        };
+        result.unwrap_err()
+    }
+
+    fn proxy_with(config: ProxyConfig) -> HttpProxy {
+        HttpProxy::new(HttpClient::new(), config)
+            .with_retry_policy(Arc::new(RetryPolicy::default().with_max_attempts(0)))
+    }
+
+    /// An address nothing listens on.
+    async fn unreachable() -> UpstreamInstance {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        UpstreamInstance::new("gone", "127.0.0.1", listener.local_addr().unwrap().port())
+    }
+
+    /// A caller that names the instance itself still learns that its circuit
+    /// is open.
+    #[tokio::test]
+    async fn every_path_counts_failures_and_then_refuses() {
+        for path in PATHS {
+            let proxy = proxy_with(ProxyConfig::default());
+            let upstream = unreachable().await;
+            for _ in 0..10 {
+                assert!(proxy.is_available(&upstream), "{path}");
+                let err = send(&proxy, path, &upstream).await;
+                assert!(!matches!(err, Error::CircuitBreakerOpen(_)), "{path}");
+            }
+            assert!(!proxy.is_available(&upstream), "{path}");
+            assert!(proxy.admit(&upstream).is_none(), "{path}");
+            let err = send(&proxy, path, &upstream).await;
+            assert!(
+                matches!(err, Error::CircuitBreakerOpen(id) if id == "gone"),
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_circuit_breaker_everything_is_admitted() {
+        for path in PATHS {
+            let proxy = proxy_with(ProxyConfig {
+                enable_circuit_breaker: false,
+                ..ProxyConfig::default()
+            });
+            let upstream = unreachable().await;
+            for _ in 0..20 {
+                assert!(proxy.is_available(&upstream), "{path}");
+                let err = send(&proxy, path, &upstream).await;
+                assert!(!matches!(err, Error::CircuitBreakerOpen(_)), "{path}");
+            }
+            proxy.admit(&upstream).unwrap().success();
+            assert!(proxy.circuit_breaker().get_metrics("gone").is_none());
+        }
+    }
+
+    /// The body passes its limit: the client's doing, not the upstream's.
+    #[tokio::test]
+    async fn a_stream_that_fails_on_the_client_side_records_nothing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = UpstreamInstance::new("silent", "127.0.0.1", port);
+        let proxy = proxy_with(ProxyConfig::default());
+        for _ in 0..12 {
+            let body = Full::new(Bytes::from_static(b"hello"));
+            let body = StreamingBody::new(crate::body::box_body(body), Some(2));
+            proxy
+                .proxy_streaming_unbuffered(Request::new(body), &upstream, None)
+                .await
+                .unwrap_err();
+        }
+        let metrics = proxy.circuit_breaker().get_metrics("silent").unwrap();
+        assert_eq!(metrics.total_count, 0);
+    }
+
+    /// Admitted, but not sent: nothing is known about the upstream.
+    #[tokio::test]
+    async fn a_request_that_cannot_be_sent_records_nothing() {
+        let proxy = proxy_with(ProxyConfig::default());
+        let upstream = UpstreamInstance::new("bad", "not a host", 80);
+        for path in ["retry", "streaming"] {
+            send(&proxy, path, &upstream).await;
+            let metrics = proxy.circuit_breaker().get_metrics("bad").unwrap();
+            assert_eq!(metrics.total_count, 0, "{path}");
+        }
     }
 }

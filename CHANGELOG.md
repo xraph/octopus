@@ -9,6 +9,23 @@ All notable changes to the Octopus API Gateway project will be documented in thi
 - The image's `latest` tag follows releases again. It moved from 0.4.1 to 0.7.0 on 2026-12-22, although the 0.5.0 notes said it would not move again. It was still what `docker pull ghcr.io/xraph/octopus` fetched, and 0.4.1 lacks the security fixes since. From now on each release moves it, except pre-releases and patches to an older minor line.
 
   What to check: if you pull `latest`, your next pull goes from 0.4.1 to 0.7.0, with the breaking changes of every release between them. Name `0.4.1` to stay where you are, or read the notes below from 0.5.0 on before you pull.
+- When the circuit breaker of every instance of an upstream is open, clients get `503` instead of `502`.
+
+### Fixed
+
+- An instance whose circuit breaker was open went on being picked by the load balancer, and each request it was picked for failed with `502` although other instances could have served it. With two instances that was half of the requests under `round_robin`, `weighted_round_robin` and `random`, and all of them under `least_connections` and `ip_hash` when the broken instance was listed first. The load balancer now passes over such instances, and asks another one when a circuit opens or runs out of test requests between the choice and the sending. WebSockets, SSE and gRPC pass over them while the circuit is open; they do not count towards the breaker, so once its 30 seconds are over they go there again even if the instance is still broken, until ordinary requests have opened the circuit again.
+- A circuit breaker that let its test requests through and saw them fail stayed half-open and refused the instance for good, until the gateway was restarted. It now opens again and tests the instance after the next timeout. Test requests whose client left before the answer had the same effect; they are now given back.
+
+  With the built-in settings, 5 test requests are let through at a time (it was 6). The circuit closes at the third success and opens at the third failure, without waiting for the others, so one slow request cannot hold it up.
+
+### Added
+
+- `HttpProxy::admit` and the `*_admitted` methods, `HttpProxy::is_available`, `Router::select_admitted_instance` and `select_ranked_instance`, and `CircuitBreaker::try_acquire` and `is_available`, for code that picks instances itself. The existing methods stay, and still fail with `CircuitBreakerOpen` when the instance they are given refuses.
+
+  What to check if you use the crates directly:
+  - `CircuitBreaker::allow_request` admits exactly `half_open_max_requests` on a half-open circuit, one fewer than before.
+  - A half-open circuit opens again once the share of its test requests that failed reaches `failure_threshold`, whatever `min_requests` is. With a `min_requests` below `half_open_max_requests` it could open at an earlier failure, or a later one.
+  - The `HttpProxy` methods no longer count a request that was sent before the circuit last changed its state.
 
 ## [0.7.0] - 2026-12-22
 

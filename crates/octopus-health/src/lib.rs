@@ -24,7 +24,7 @@ pub use checker::{
     HealthStatus, HttpHealthCheck, TcpHealthCheck,
 };
 pub use circuit_breaker::{
-    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerMetrics, CircuitState,
+    CircuitBreaker, CircuitBreakerConfig, CircuitBreakerMetrics, CircuitBreakerPermit, CircuitState,
 };
 pub use tracker::{HealthMetrics, HealthSnapshot, HealthTracker, HealthTrackerConfig};
 
@@ -35,7 +35,8 @@ pub mod prelude {
         HealthStatus, HttpHealthCheck, TcpHealthCheck,
     };
     pub use crate::circuit_breaker::{
-        CircuitBreaker, CircuitBreakerConfig, CircuitBreakerMetrics, CircuitState,
+        CircuitBreaker, CircuitBreakerConfig, CircuitBreakerMetrics, CircuitBreakerPermit,
+        CircuitState,
     };
     pub use crate::tracker::{HealthMetrics, HealthSnapshot, HealthTracker, HealthTrackerConfig};
 }

@@ -323,26 +323,94 @@ impl Router {
         upstream_name: &str,
         key: &str,
     ) -> Result<UpstreamInstance> {
+        let cluster = self.cluster_with_healthy(upstream_name)?;
+        let healthy = cluster.healthy_instances();
+        let index = self.balance(upstream_name, &healthy, key);
+        Ok(healthy[index].clone())
+    }
+
+    /// [`select_instance_with_key`](Self::select_instance_with_key) among those
+    /// healthy instances that `rank` puts lowest.
+    pub fn select_ranked_instance<R: Ord>(
+        &self,
+        upstream_name: &str,
+        key: &str,
+        rank: impl Fn(&UpstreamInstance) -> R,
+    ) -> Result<UpstreamInstance> {
+        let cluster = self.cluster_with_healthy(upstream_name)?;
+        let mut best = None;
+        let mut candidates = Vec::new();
+        for instance in cluster.healthy_instances() {
+            let rank = Some(rank(instance));
+            if candidates.is_empty() || rank < best {
+                best = rank;
+                candidates = vec![instance];
+            } else if rank == best {
+                candidates.push(instance);
+            }
+        }
+        let index = self.balance(upstream_name, &candidates, key);
+        Ok(candidates[index].clone())
+    }
+
+    /// Select an upstream instance that admits the request, such as one whose
+    /// circuit breaker lets it through, and return what `admit` gave for it.
+    ///
+    /// The load balancer picks among the healthy instances `available` holds
+    /// for, so the ones it skips do not distort the strategy. `available` is
+    /// only a hint, which may be out of date by the time an instance is
+    /// picked: `admit` decides, and another instance is picked when it refuses.
+    ///
+    /// Fails with [`Error::CircuitBreakerOpen`] once `admit` has refused every
+    /// healthy instance, the ones that were not `available` included.
+    pub fn select_admitted_instance<T>(
+        &self,
+        upstream_name: &str,
+        key: &str,
+        available: impl Fn(&UpstreamInstance) -> bool,
+        mut admit: impl FnMut(&UpstreamInstance) -> Option<T>,
+    ) -> Result<(UpstreamInstance, T)> {
+        let cluster = self.cluster_with_healthy(upstream_name)?;
+        let healthy = cluster.healthy_instances();
+        let (mut candidates, skipped): (Vec<_>, Vec<_>) =
+            healthy.into_iter().partition(|i| available(i));
+
+        while !candidates.is_empty() {
+            let index = self.balance(upstream_name, &candidates, key);
+            let instance = candidates.remove(index);
+            if let Some(admission) = admit(instance) {
+                return Ok((instance.clone(), admission));
+            }
+        }
+        // One of these may have come back since it was skipped.
+        skipped
+            .into_iter()
+            .find_map(|i| admit(i).map(|admission| (i.clone(), admission)))
+            .ok_or_else(|| Error::CircuitBreakerOpen(upstream_name.to_string()))
+    }
+
+    /// The cluster of that name, which has at least one healthy instance.
+    fn cluster_with_healthy(&self, upstream_name: &str) -> Result<UpstreamCluster> {
         let cluster = self.get_upstream(upstream_name).ok_or_else(|| {
             Error::UpstreamConnection(format!("Upstream '{upstream_name}' not found"))
         })?;
-
-        let healthy = cluster.healthy_instances();
-
-        if healthy.is_empty() {
+        if cluster.healthy_count() == 0 {
             return Err(Error::UpstreamConnection(format!(
                 "No healthy instances for upstream '{upstream_name}'"
             )));
         }
+        Ok(cluster)
+    }
 
+    /// The index in `instances`, which is not empty, that the upstream's load
+    /// balancer picks.
+    fn balance(&self, upstream_name: &str, instances: &[&UpstreamInstance], key: &str) -> usize {
         let lb = self
             .load_balancers
             .get(upstream_name)
             .map(|r| Arc::clone(r.value()))
             .unwrap_or_else(|| Arc::clone(&self.default_lb));
-
-        let index = lb.select(&healthy, key).unwrap_or(0);
-        Ok(healthy[index].clone())
+        lb.select(instances, key).unwrap_or(0)
     }
 
     /// Select an upstream instance from a cluster (convenience method, uses empty key).
@@ -719,5 +787,147 @@ mod tests {
         assert!(router.routes_by_id("lpr-1").is_empty());
         assert_eq!(router.total_route_count(), 1);
         assert_eq!(router.remove_routes_by_id("missing"), 0);
+    }
+
+    /// Upstream `up` of three instances, `i0` to `i2`.
+    fn three(strategy: LoadBalanceStrategy) -> Router {
+        let router = Router::new();
+        let mut cluster = UpstreamCluster::new("up");
+        cluster.strategy = strategy;
+        for i in 0..3_u16 {
+            cluster.add_instance(UpstreamInstance::new(
+                format!("i{i}"),
+                "127.0.0.1",
+                9000 + i,
+            ));
+        }
+        router.register_upstream(cluster);
+        router
+    }
+
+    const STRATEGIES: [LoadBalanceStrategy; 5] = [
+        LoadBalanceStrategy::RoundRobin,
+        LoadBalanceStrategy::WeightedRoundRobin,
+        LoadBalanceStrategy::Random,
+        LoadBalanceStrategy::LeastConnections,
+        LoadBalanceStrategy::IpHash,
+    ];
+
+    #[test]
+    fn plain_selection_takes_every_healthy_instance() {
+        let router = three(LoadBalanceStrategy::RoundRobin);
+        let picked: Vec<_> = (0..4)
+            .map(|_| router.select_instance("up").unwrap().id)
+            .collect();
+        assert_eq!(picked, ["i0", "i1", "i2", "i0"]);
+    }
+
+    #[test]
+    fn admitted_selection_skips_what_is_not_available() {
+        for strategy in STRATEGIES {
+            let router = three(strategy);
+            for n in 0..50 {
+                let (instance, admission) = router
+                    .select_admitted_instance(
+                        "up",
+                        &format!("10.0.0.{n}"),
+                        |i| i.id != "i1",
+                        |i| Some(i.id.clone()),
+                    )
+                    .unwrap();
+                assert_ne!(instance.id, "i1", "{strategy:?}");
+                assert_eq!(instance.id, admission);
+            }
+        }
+    }
+
+    /// A skipped instance does not push its share onto one neighbour.
+    #[test]
+    fn admitted_round_robin_stays_even() {
+        let router = three(LoadBalanceStrategy::RoundRobin);
+        let picked: Vec<_> = (0..6)
+            .map(|_| {
+                router
+                    .select_admitted_instance("up", "", |i| i.id != "i0", |_| Some(()))
+                    .unwrap()
+                    .0
+                    .id
+            })
+            .collect();
+        assert_eq!(picked, ["i1", "i2", "i1", "i2", "i1", "i2"]);
+    }
+
+    /// Available when picked from, refused when asked: another one is asked,
+    /// each once, down to those that were not available at first.
+    #[test]
+    fn admitted_selection_asks_every_instance_before_giving_up() {
+        for strategy in STRATEGIES {
+            let router = three(strategy);
+            for last in ["i0", "i2"] {
+                let mut asked = Vec::new();
+                let (instance, ()) = router
+                    .select_admitted_instance(
+                        "up",
+                        "",
+                        |i| i.id != last,
+                        |i| {
+                            asked.push(i.id.clone());
+                            (i.id == last).then_some(())
+                        },
+                    )
+                    .unwrap();
+                assert_eq!(instance.id, last);
+                assert_eq!(asked.len(), 3, "{strategy:?}: {asked:?}");
+                assert_eq!(asked[2], last);
+            }
+            let refused = router.select_admitted_instance("up", "", |_| true, |_| None::<()>);
+            assert!(matches!(refused, Err(Error::CircuitBreakerOpen(up)) if up == "up"));
+        }
+    }
+
+    #[test]
+    fn ranked_selection_balances_over_the_lowest_rank() {
+        for (ranks, want) in [
+            ([0, 0, 0], ["i0", "i1", "i2", "i0"]),
+            ([2, 0, 1], ["i1", "i1", "i1", "i1"]),
+            ([1, 2, 1], ["i0", "i2", "i0", "i2"]),
+            ([2, 2, 1], ["i2", "i2", "i2", "i2"]),
+        ] {
+            let router = three(LoadBalanceStrategy::RoundRobin);
+            let picked: Vec<_> = (0..4)
+                .map(|_| {
+                    router
+                        .select_ranked_instance("up", "", |i| ranks[usize::from(i.port - 9000)])
+                        .unwrap()
+                        .id
+                })
+                .collect();
+            assert_eq!(picked, want, "{ranks:?}");
+        }
+    }
+
+    #[test]
+    fn selection_needs_an_upstream_with_a_healthy_instance() {
+        let router = three(LoadBalanceStrategy::RoundRobin);
+        let mut cluster = UpstreamCluster::new("down");
+        let mut instance = UpstreamInstance::new("i0", "127.0.0.1", 9000);
+        instance.mark_unhealthy();
+        cluster.add_instance(instance);
+        router.register_upstream(cluster);
+        let errors = |upstream| {
+            let admitted = router.select_admitted_instance(upstream, "", |_| true, |_| Some(()));
+            [
+                router.select_instance(upstream).err(),
+                router.select_ranked_instance(upstream, "", |_| 0).err(),
+                admitted.err(),
+            ]
+            .map(|e| e.map(|e| e.to_string()).unwrap_or_default())
+        };
+        assert_eq!(errors("up"), ["", "", ""]);
+        for (upstream, want) in [("down", "No healthy instances"), ("none", "not found")] {
+            for err in errors(upstream) {
+                assert!(err.contains(want), "{err}");
+            }
+        }
     }
 }

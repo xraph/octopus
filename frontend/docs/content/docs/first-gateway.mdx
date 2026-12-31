@@ -1,6 +1,6 @@
 ---
 title: Build Your First Gateway
-description: A complete walkthrough that routes traffic to multiple microservices with load balancing, health checks, authentication, and observability.
+description: A complete walkthrough that routes traffic to multiple microservices with load balancing, circuit breaking, authentication, and observability.
 ---
 
 import { Step, Steps } from 'fumadocs-ui/components/steps';
@@ -11,8 +11,8 @@ import { Card, Cards } from 'fumadocs-ui/components/card';
 # Build Your First Gateway
 
 In this guide you'll build a gateway that routes traffic to three backend services, load-balances
-across instances, runs active health checks, authenticates requests with JWT, and exposes
-Prometheus metrics.
+across instances, stops sending to instances that stop answering, authenticates requests with JWT, and
+exposes Prometheus metrics.
 
 ## What you'll build
 
@@ -20,7 +20,7 @@ A gateway that:
 
 - Routes to three backend services (users, orders, products).
 - Load-balances across multiple instances of a service.
-- Runs active health checks on upstreams.
+- Passes over instances that stopped answering, with a circuit breaker for each.
 - Authenticates requests with a JWT auth provider, with public paths excluded.
 - Serves health probes (`/livez`, `/readyz`, `/startupz`) and Prometheus metrics.
 
@@ -116,8 +116,9 @@ upstreams:
 
 <Callout type="warn">
   `lb_policy` and instance weights apply to upstreams from a config file. `health_check` and
-  `circuit_breaker` are parsed and validated but not yet wired into the static path; they are
-  honored on the Kubernetes/operator-driven path. See
+  `circuit_breaker` are parsed and validated but their values are not used yet: there are no active
+  health checks, and every instance has a [circuit breaker](/docs/concepts/circuit-breaker) with
+  built-in settings. See
   [Upstreams](/docs/configuration/upstreams), [Load balancing](/docs/concepts/load-balancing), and
   [Health checks](/docs/concepts/health-checks).
 </Callout>

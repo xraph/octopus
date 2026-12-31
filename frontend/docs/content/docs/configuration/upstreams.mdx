@@ -43,8 +43,8 @@ upstreams:
 | `name` | string | none | Unique upstream name, referenced by `routes[].upstream`. **Required.** |
 | `instances` | array | none | Service instances. **Required** (may be empty, but routing then has no target). |
 | `lb_policy` | string | `round_robin` | Load-balancing policy. See [valid values](#load-balancing-policy). |
-| `health_check` | object | none | Active health checking. See [below](#health-check). |
-| `circuit_breaker` | object | none | Circuit breaker. See [below](#circuit-breaker). |
+| `health_check` | object | none | Active health checking, not used yet. See [below](#health-check). |
+| `circuit_breaker` | object | none | Circuit breaker settings, not used yet. See [below](#circuit-breaker). |
 
 ## Load-balancing policy
 
@@ -62,8 +62,9 @@ upstreams:
 every hot reload. An unrecognized `lb_policy` logs a warning and balances round-robin.
 
 <Callout type="warn">
-  `health_check` and `circuit_breaker` on an upstream are parsed and validated but not yet wired
-  into the static registration path. See
+  `health_check` and `circuit_breaker` on an upstream are parsed and validated but their values are
+  not used yet: there are no active health checks, and every instance has a circuit breaker with
+  built-in settings. See
   [Load balancing](/docs/concepts/load-balancing), [Health checks](/docs/concepts/health-checks),
   and [Circuit breaker](/docs/concepts/circuit-breaker) for the runtime model.
 </Callout>
@@ -80,7 +81,8 @@ every hot reload. An unrecognized `lb_policy` logs a warning and balances round-
 
 ## Health check
 
-The `health_check` object configures active health checking for the upstream.
+The `health_check` object describes active health checking for the upstream. The gateway does not run
+the checks yet.
 
 ```yaml
 health_check:
@@ -103,7 +105,9 @@ health_check:
 
 ## Circuit breaker
 
-The `circuit_breaker` object trips the upstream after a sustained error rate.
+The `circuit_breaker` object describes when an instance stops getting requests after a sustained
+error rate. Its values are not used yet; see [Circuit breaker](/docs/concepts/circuit-breaker) for
+the built-in ones and for what happens to requests while a circuit is open.
 
 ```yaml
 circuit_breaker:

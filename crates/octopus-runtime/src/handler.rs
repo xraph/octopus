@@ -1819,7 +1819,7 @@ impl RequestHandler {
         let (upstream_key, conv_rewrite) = self
             .resolve_upstream_with_path(&route, &host, &path)
             .await?;
-        let instance = self.router.select_instance(&upstream_key).map_err(|e| {
+        let instance = self.select_stream_instance(&upstream_key).map_err(|e| {
             tracing::error!(upstream = %upstream_key, error = %e, "No upstream for WebSocket");
             Error::NoHealthyUpstream
         })?;
@@ -1970,7 +1970,7 @@ impl RequestHandler {
         let (upstream_key, conv_rewrite) = self
             .resolve_upstream_with_path(&route, &host, &path)
             .await?;
-        let instance = self.router.select_instance(&upstream_key).map_err(|e| {
+        let instance = self.select_stream_instance(&upstream_key).map_err(|e| {
             tracing::error!(upstream = %upstream_key, error = %e, "No upstream for SSE");
             Error::NoHealthyUpstream
         })?;
@@ -2138,7 +2138,7 @@ impl RequestHandler {
         let (upstream_key, conv_rewrite) = self
             .resolve_upstream_with_path(&route, &host, &path)
             .await?;
-        let instance = self.router.select_instance(&upstream_key).map_err(|e| {
+        let instance = self.select_stream_instance(&upstream_key).map_err(|e| {
             error!(upstream = %upstream_key, error = %e, "No upstream for gRPC");
             Error::NoHealthyUpstream
         })?;
@@ -2279,6 +2279,18 @@ impl RequestHandler {
         }
     }
 
+    /// Select an instance for a WebSocket, an SSE stream or a gRPC call.
+    ///
+    /// These connect to the upstream by themselves and tell its circuit
+    /// breaker nothing. So they pass an instance over only while it refuses
+    /// requests, not until its circuit is closed: with no other requests to
+    /// close it, that would be for good. With every instance refusing, they
+    /// try one all the same.
+    fn select_stream_instance(&self, upstream_key: &str) -> Result<UpstreamInstance> {
+        self.router
+            .select_ranked_instance(upstream_key, "", |i| !self.proxy.is_available(i))
+    }
+
     /// Handle the actual proxying logic (called after middleware)
     ///
     /// `streamed` carries the client's body when it is being streamed; `req`
@@ -2346,8 +2358,15 @@ impl RequestHandler {
         let (upstream_key, conv_rewrite) = self
             .resolve_upstream_with_path(&route, &host, &path)
             .await?;
-        let instance = match self.router.select_instance(&upstream_key) {
-            Ok(instance) => instance,
+        // One whose circuit breaker lets this request through.
+        let selected = self.router.select_admitted_instance(
+            &upstream_key,
+            "",
+            |instance| self.proxy.is_available(instance),
+            |instance| self.proxy.admit(instance),
+        );
+        let (instance, admission) = match selected {
+            Ok(selected) => selected,
             Err(e) => {
                 let latency = start_time.elapsed();
                 error!(
@@ -2419,17 +2438,18 @@ impl RequestHandler {
                 let (parts, _) = req.into_parts();
                 let result = self
                     .proxy
-                    .proxy_streaming_unbuffered(
+                    .proxy_streaming_admitted(
                         Request::from_parts(parts, body),
                         &instance,
                         route.timeout,
+                        admission,
                     )
                     .await;
                 (result, Some(progress))
             }
             None => (
                 self.proxy
-                    .proxy_with_retry_unbuffered(req, &instance, route.timeout)
+                    .proxy_with_retry_admitted(req, &instance, route.timeout, admission)
                     .await,
                 None,
             ),
